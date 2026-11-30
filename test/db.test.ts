@@ -106,8 +106,8 @@ test('a version-1 database is upgraded in place, keeping its members', (t) => {
   raw.exec("PRAGMA user_version = 1; INSERT INTO members (id, handle, display_name, created_at) VALUES ('m_1', 'sam', 'Sam', 1)")
   raw.close()
   const db = openDatabaseFile(path)
-  assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 4)
-  assert.equal(SCHEMA_VERSION, 4)
+  assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION)
+  assert.equal(SCHEMA_VERSION, 5)
   assert.equal((db.prepare('SELECT handle FROM members').get() as { handle: string }).handle, 'sam')
   assert.equal((db.prepare('SELECT count(*) AS n FROM handoffs').get() as { n: number }).n, 0)
   db.close()
@@ -134,7 +134,7 @@ test('a version-2 database with handoffs is upgraded in place, numbered in sendi
       ('h_2', 'c2', 'm_a', 'd_a', 'm_s', 'none', NULL, NULL, x'03', 'expired', 200, 250, NULL, NULL, 250);`)
   raw.close()
   const db = openDatabaseFile(path)
-  assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 4)
+  assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION)
   const rows = db.prepare('SELECT id, status, title, body, seq, changed_at, report_count FROM handoffs ORDER BY seq').all()
   assert.deepEqual(
     rows.map((r) => ({ ...r })),
@@ -202,7 +202,7 @@ test('a version-3 database with handoffs is upgraded in place to relay grants', 
     UPDATE counters SET value = 1 WHERE name = 'handoff_seq';`)
   raw.close()
   const db = openDatabaseFile(path)
-  assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 4)
+  assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION)
   assert.deepEqual(
     { ...(db.prepare('SELECT id, status, title, body, seq FROM handoffs').get() as object) },
     { id: 'h_1', status: 'pending', title: 'Title', body: 'Body', seq: 1 },
@@ -234,5 +234,82 @@ test('schema 4: relay_grants columns, reference and index', (t) => {
       return `${i.name}(${cols.join(',')})${i.unique ? ' unique' : ''}`
     })
   assert.deepEqual(indexes, ['relay_grants_device(device_id)'])
+  db.close()
+})
+
+function v4Database(path: string): void {
+  const raw = new DatabaseSync(path, { enableForeignKeyConstraints: true })
+  for (const migration of MIGRATIONS.slice(0, 4)) raw.exec(migration)
+  raw.exec(`PRAGMA user_version = 4;
+    UPDATE team SET name = 'Billing crew';
+    INSERT INTO members (id, handle, display_name, created_at) VALUES
+      ('m_ffffffffffffffffffffffffffffffff', 'alex', 'Alex', 2), ('m_0123456789abcdef0123456789abcdef', 'sam', 'Sam', 1);
+    INSERT INTO devices (id, member_id, name, secret_hash, created_at) VALUES
+      ('d_a', 'm_ffffffffffffffffffffffffffffffff', 'desk', x'00', 1), ('d_s', 'm_0123456789abcdef0123456789abcdef', 'desk', x'00', 1);
+    INSERT INTO handoffs (id, client_id, sender_member_id, sender_device_id, recipient_member_id, enc, title, body,
+        request_hash, status, created_at, expires_at, seq, changed_at) VALUES
+      ('h_1', 'c1', 'm_ffffffffffffffffffffffffffffffff', 'd_a', 'm_0123456789abcdef0123456789abcdef', 'none', 'T', 'B', x'01', 'pending', 100, 9000, 1, 100);
+    UPDATE counters SET value = 1 WHERE name = 'handoff_seq';
+    INSERT INTO relay_grants (id, device_id, name, secret_hash, created_at) VALUES ('g_1', 'd_s', 'phone', x'00', 1);`)
+  raw.close()
+}
+
+test('a version-4 database is upgraded in place to schema 5 with a team id from its earliest member', (t) => {
+  const path = join(tempDir(t), DATABASE_FILE)
+  v4Database(path)
+  const db = openDatabaseFile(path)
+  assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 5)
+  const team = { ...(db.prepare('SELECT name, team_id, name_at, linked, servers FROM team').get() as object) }
+  assert.deepEqual(team, { name: 'Billing crew', team_id: 'team_0123456789abcdef0123456789abcdef', name_at: 0, linked: 0, servers: null })
+  assert.equal((db.prepare('SELECT count(*) AS n FROM handoffs').get() as { n: number }).n, 1)
+  assert.equal((db.prepare('SELECT count(*) AS n FROM relay_grants').get() as { n: number }).n, 1)
+  assert.equal((db.prepare('SELECT display_name_at FROM members LIMIT 1').get() as { display_name_at: number }).display_name_at, 0)
+  assert.equal((db.prepare('SELECT name_at FROM devices LIMIT 1').get() as { name_at: number }).name_at, 0)
+  assert.equal((db.prepare("SELECT value FROM counters WHERE name = 'membership_version'").get() as { value: number }).value, 0)
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+  db.close()
+})
+
+test('two copies of one version-4 database get the same team id; fresh databases get different random ones', (t) => {
+  const dir = tempDir(t)
+  const a = join(dir, 'a.db')
+  const b = join(dir, 'b.db')
+  v4Database(a)
+  v4Database(b)
+  const ids = [a, b].map((path) => {
+    const db = openDatabaseFile(path)
+    const id = (db.prepare('SELECT team_id FROM team').get() as { team_id: string }).team_id
+    db.close()
+    return id
+  })
+  assert.equal(ids[0], ids[1])
+  const fresh = [openDataDir(tempDir(t)), openDataDir(tempDir(t))]
+  const freshIds = fresh.map((db) => (db.prepare('SELECT team_id FROM team').get() as { team_id: string }).team_id)
+  for (const id of freshIds) assert.match(id, /^team_[0-9a-f]{32}$/)
+  assert.notEqual(freshIds[0], freshIds[1])
+  for (const db of fresh) db.close()
+})
+
+test('the team id survives reopening', (t) => {
+  const dir = tempDir(t)
+  const first = openDataDir(dir)
+  const id = (first.prepare('SELECT team_id FROM team').get() as { team_id: string }).team_id
+  first.close()
+  const again = openDataDir(dir)
+  assert.equal((again.prepare('SELECT team_id FROM team').get() as { team_id: string }).team_id, id)
+  again.close()
+})
+
+test('schema 5: peer_links columns', (t) => {
+  const db = openDataDir(tempDir(t))
+  const columns = (db.prepare('PRAGMA table_info(peer_links)').all() as Array<{ name: string; type: string; notnull: number; pk: number }>)
+    .map((c) => `${c.name} ${c.type}${c.notnull ? ' NOT NULL' : ''}${c.pk ? ' PK' : ''}`)
+  assert.deepEqual(columns, [
+    'address TEXT PK',
+    'linked INTEGER NOT NULL',
+    'last_exchange_at INTEGER',
+    'last_error TEXT',
+    'last_error_at INTEGER',
+  ])
   db.close()
 })

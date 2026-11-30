@@ -50,6 +50,8 @@ export interface SendResult {
 /** What a recipient's device is sent in a `handoff.incoming` event. */
 export interface Offer {
   id: string
+  /** The id the sender chose in `handoff.send` (server-failover, design D10). */
+  clientId: string
   recipientMemberId: string
   from: { id: string; handle: string; displayName: string }
   payload: Payload
@@ -206,11 +208,12 @@ export function sendHandoff(
 // ---------------------------------------------------------------------------------------------------------
 // Offering and acknowledging
 
-const OFFER_COLUMNS = `h.id, h.recipient_member_id, h.enc, h.title, h.body, h.created_at, h.expires_at,
+const OFFER_COLUMNS = `h.id, h.client_id, h.recipient_member_id, h.enc, h.title, h.body, h.created_at, h.expires_at,
   m.id AS from_id, m.handle AS from_handle, m.display_name AS from_display_name`
 
 interface OfferRow {
   id: string
+  client_id: string
   recipient_member_id: string
   enc: 'none'
   title: string
@@ -225,6 +228,7 @@ interface OfferRow {
 function toOffer(r: OfferRow): Offer {
   return {
     id: r.id,
+    clientId: r.client_id,
     recipientMemberId: r.recipient_member_id,
     from: { id: r.from_id, handle: r.from_handle, displayName: r.from_display_name },
     payload: { enc: r.enc, title: r.title, body: r.body },

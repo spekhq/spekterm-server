@@ -9,6 +9,20 @@ const logFile = process.env.OUTBOUND_LOG
 const record = (what) => appendFileSync(logFile, `${process.pid} ${what}\n`)
 
 subscribe('net.client.socket', () => record('net.client.socket'))
+
+// Where each client socket goes: the host and port it is asked to connect to (server-failover: a secondary may
+// connect to its primary and nowhere else).
+const net = createRequire(import.meta.url)('node:net')
+const originalConnect = net.Socket.prototype.connect
+net.Socket.prototype.connect = function (...args) {
+  const first = Array.isArray(args[0]) ? args[0][0] : args[0]
+  if (first !== null && typeof first === 'object') {
+    if (first.path === undefined) record(`net.connect ${first.host ?? 'localhost'}:${first.port}`)
+  } else if (typeof first === 'number' || (typeof first === 'string' && /^\d+$/.test(first))) {
+    record(`net.connect ${typeof args[1] === 'string' ? args[1] : 'localhost'}:${first}`)
+  }
+  return originalConnect.apply(this, args)
+}
 subscribe('udp.socket', () => record('udp.socket'))
 
 const require = createRequire(import.meta.url)

@@ -176,4 +176,82 @@ test('the outbound probe records lookups and sockets', async (t) => {
   const log = readFileSync(logFile, 'utf8')
   assert.match(log, /dns\.lookup\(localhost\)/)
   assert.match(log, /net\.client\.socket/)
+  assert.match(log, /net\.connect 127\.0\.0\.1:9/)
+})
+
+test('a primary with two linked secondaries opens no socket; each secondary connects only to its primary (server-failover)', async (t) => {
+  const { makeSelfSigned } = await import('./helpers/certs.ts')
+  const { freePort } = await import('./helpers/process.ts')
+  const { loadTls } = await import('../src/tls.ts')
+  const { mkdirSync } = await import('node:fs')
+  const root = tempDir(t)
+  const logFile = join(root, 'outbound.log')
+  writeFileSync(logFile, '')
+  const nodes = await Promise.all(['primary', 'secondary1', 'secondary2'].map(async (name) => {
+    const dir = join(root, name)
+    mkdirSync(join(dir, 'data'), { recursive: true })
+    const cert = makeSelfSigned(dir)
+    return { name, dir, cert, port: await freePort(), fp: loadTls(cert).fingerprint }
+  }))
+  const [p, s1, s2] = nodes as [(typeof nodes)[number], (typeof nodes)[number], (typeof nodes)[number]]
+  const url = (n: typeof p) => `wss://127.0.0.1:${n.port}`
+  const base = (n: typeof p) => ({
+    DATA_DIR: join(n.dir, 'data'), PUBLIC_URL: url(n), TLS_CERT: n.cert.certPath, TLS_KEY: n.cert.keyPath,
+    NODE_OPTIONS: `--import=${PROBE}`, OUTBOUND_LOG: logFile,
+  })
+  const secrets = ['first-'.padEnd(32, '1'), 'second-'.padEnd(32, '2')]
+  const primary = await spawnServer({
+    ...base(p), PEER_ROLE: 'primary',
+    PEER_1_URL: url(s1), PEER_1_FP: s1.fp, PEER_1_SECRET: secrets[0]!,
+    PEER_2_URL: url(s2), PEER_2_FP: s2.fp, PEER_2_SECRET: secrets[1]!,
+  }, [], p.port)
+  t.after(() => primary.child.kill('SIGKILL'))
+  const secondaries = []
+  for (const [i, n] of [s1, s2].entries()) {
+    const child = await spawnServer({ ...base(n), PEER_ROLE: 'secondary', PEER_URL: url(p), PEER_FP: p.fp, PEER_SECRET: secrets[i]! }, [], n.port)
+    t.after(() => child.child.kill('SIGKILL'))
+    secondaries.push(child)
+  }
+  const deadline = Date.now() + 30_000
+  while ((primary.output().match(/linked for the first time;/g) ?? []).length < 2) {
+    if (Date.now() > deadline) throw new Error(`the secondaries did not link:\n${primary.output()}`)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  const lines = readFileSync(logFile, 'utf8').trim().split('\n').filter((l) => !l.endsWith('probe loaded'))
+  const byPid = (pid: number | undefined) => lines.filter((l) => l.startsWith(`${pid} `)).map((l) => l.slice(String(pid).length + 1))
+  assert.deepEqual(byPid(primary.child.pid), [])
+  for (const s of secondaries) {
+    const own = byPid(s.child.pid)
+    assert.ok(own.length > 0, 'the secondary dialed')
+    for (const line of own) assert.ok(line === 'net.client.socket' || line === `net.connect 127.0.0.1:${p.port}`, line)
+  }
+})
+
+test('peer links keep secrets out of every server log; device ids appear (server-failover)', async (t) => {
+  const { createHash } = await import('node:crypto')
+  const { makeTeam, until } = await import('./helpers/peers.ts')
+  const { createInvite, join: joinTeam, revokeDevice } = await import('../src/team.ts')
+  const team = await makeTeam(t, 2)
+  const nodes = [team.primary, ...team.secondaries]
+  for (const node of nodes) await team.start(node)
+  const hub = team.primary.server!.peers as unknown as { linked(n: number): boolean }
+  await until(() => hub.linked(1) && hub.linked(2), 10_000, 'both links')
+  await until(() => team.primary.logs.filter((l) => l.includes('linked for the first time;')).length === 2, 10_000, 'both first links')
+  const { TestClient } = await import('./helpers/client.ts')
+  const joining = await TestClient.open(team.primary.connectUrl, { rejectUnauthorized: false })
+  const joined = await joining.request('join', { protocol: [1], code: createInvite(team.primary.db!, {}, Date.now).code, handle: 'kim', displayName: 'Kim', deviceName: 'desk' })
+  joining.close()
+  const kim = { device: { id: joined.r.deviceId as string }, deviceSecret: joined.r.deviceSecret as string }
+  void joinTeam
+  const known = (node: (typeof nodes)[number]) => node.db!.prepare('SELECT 1 FROM devices WHERE id = ?').get(kim.device.id) !== undefined
+  await until(() => team.secondaries.every(known), 10_000, 'the device everywhere')
+  revokeDevice(team.primary.db!, kim.device.id, Date.now)
+  const gone = (node: (typeof nodes)[number]) => (node.db!.prepare('SELECT revoked_at FROM devices WHERE id = ?').get(kim.device.id) as { revoked_at: number | null }).revoked_at !== null
+  await until(() => team.secondaries.every(gone), 10_000, 'the revocation everywhere')
+  const output = nodes.map((n) => n.logs.join('\n')).join('\n')
+  const hash = createHash('sha256').update(kim.deviceSecret).digest('hex')
+  for (const secret of [...team.secondaries.map((s) => s.secret), kim.deviceSecret, hash]) {
+    assert.equal(output.includes(secret), false, 'a server log contains a secret')
+  }
+  assert.ok(output.includes(kim.device.id))
 })

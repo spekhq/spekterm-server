@@ -8,6 +8,10 @@ When its operator turns it on (off by default), it can also relay a member's own
 desktop, for spekterm's remote access away from the desktop's network. The relay is blind: the phone's TLS ends
 at the desktop, not at the server.
 
+A team that cannot afford its server being down can also run more than one (optional, off until the operator
+configures it): a primary and up to eight secondaries that all serve at once and share only who is on the team, so
+spekterm keeps working through whichever answers without anyone joining again.
+
 - What it is and why: [`docs/PRD.md`](docs/PRD.md)
 - Running it: [`docs/self-hosting.md`](docs/self-hosting.md)
 - The wire protocol spekterm speaks to it: [`docs/protocol.md`](docs/protocol.md)

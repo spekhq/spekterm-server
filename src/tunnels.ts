@@ -9,7 +9,7 @@ import type { Database } from './db.ts'
 import { type ErrorCode, ProtocolError, RELAY_ERROR_CODES, badParams } from './errors.ts'
 import { CLOSE_CODES, negotiate, parseFrame } from './protocol.ts'
 import { touchGrant, validateId, verifyGrant } from './relay.ts'
-import { type Clock, authenticate, newId } from './team.ts'
+import { type Clock, type UnknownDeviceCode, authenticate, newId } from './team.ts'
 
 /** The operations of `/relay`; the protocol document test compares them with section 13. */
 export const RELAY_OPERATIONS = ['relay.open', 'relay.accept'] as const
@@ -64,6 +64,8 @@ export interface RelayHost {
   log(message: string): void
   /** The device's current `/connect` connection, if any. */
   desktopConnection(deviceId: string): DesktopConnection | undefined
+  /** How `relay.accept` answers a device this server does not know (server-failover, design D8). */
+  unknownDevice?(): UnknownDeviceCode
 }
 
 type LegState = 'pending' | 'waiting' | 'refusing' | 'spliced' | 'closed'
@@ -480,7 +482,7 @@ export class Relay {
     if (typeof p.deviceId !== 'string') throw badParams('deviceId', 'deviceId must be a string')
     if (typeof p.deviceSecret !== 'string') throw badParams('deviceSecret', 'deviceSecret must be a string')
     const tunnelId = validateId(p.tunnel, 'tunnel')
-    authenticate(this.host.db, p.deviceId, p.deviceSecret, this.host.now)
+    authenticate(this.host.db, p.deviceId, p.deviceSecret, this.host.now, this.host.unknownDevice?.() ?? 'AUTH_FAILED')
     const tunnel = this.#tunnels.get(tunnelId)
     if (tunnel === undefined || tunnel.state !== 'pending' || tunnel.deviceId !== p.deviceId) {
       throw new ProtocolError('TUNNEL_UNKNOWN', 'no such tunnel is waiting for this device')

@@ -29,6 +29,9 @@ docker run -d --name spekterm-server --restart unless-stopped \
 | `RELAY` | `on` to relay members' phones to their own desktops (section 7). Default `off`. |
 | `RELAY_MAX_TUNNELS` | The most relay tunnels at once. Default `32` (1–1000). |
 | `RELAY_KIB_PER_SECOND` | The most KiB per second each direction of a tunnel carries. Default `512` (0–1048576; `0` means no cap). |
+| `PEER_ROLE` | `primary` or `secondary`, for a team that runs more than one server (section 8). Unset: a single server. |
+| `PEER_URL`, `PEER_FP`, `PEER_SECRET` | On a secondary: the primary's address, its certificate's fingerprint (optional; when it is self-signed or from a private authority) and the secret the primary holds for this secondary. |
+| `PEER_1_URL`, `PEER_1_FP`, `PEER_1_SECRET`, … `PEER_8_…` | On a primary: each secondary's address, fingerprint (optional) and secret, numbered from 1 without gaps. |
 
 spekterm only connects over `wss://`, so the server needs TLS one way or the other.
 
@@ -72,7 +75,8 @@ team.example.com {
 }
 ```
 
-The proxy must forward `/connect` (and `/relay`, if you turn relaying on) as a WebSocket upgrade and keep idle
+The proxy must forward `/connect` (and `/relay`, if you turn relaying on, and `/peer` on a primary with secondaries,
+section 8) as a WebSocket upgrade and keep idle
 connections open for at least a minute (the server pings every 30 seconds). Caddy's `reverse_proxy` above
 forwards every path, both included. Invites carry no certificate fingerprint; spekterm checks the certificate
 against the system's trust store.
@@ -192,3 +196,71 @@ to the server, and the server passes the bytes between them.
 
   It runs on 127.0.0.1 only, for a few minutes, and prints the server process's CPU and memory per scenario.
 
+## 8. Running more than one server
+
+If your team cannot afford its server being down, run more: one **primary** (the server you have) and up to eight
+**secondaries** on other machines. spekterm keeps a connection to each and sends through whichever answers; nobody
+joins again.
+
+**What it does.** Every server serves at once. A handoff stays on the server it was sent through, with everything that
+follows it. Only who is on the team is shared: the team, its members and their devices (with the hash of each device's
+secret). Each secondary keeps one connection open to the primary — the only connection a server ever opens — and a
+change made on one secondary reaches the others through the primary within seconds.
+
+**What it does not do.**
+
+- A handoff waiting on a server that goes down waits for it to come back. New handoffs go through another server.
+- While the primary is down, nobody can join, and a change made on one secondary (a revoked laptop, say) does not
+  reach the other secondaries. Run the same command on each secondary to apply it everywhere at once.
+- Each server's operator sees the whole membership and the handoffs that pass through their server. Whoever
+  controls a secondary, or holds its secret, can add devices to every server: trust each machine as you trust the
+  primary.
+
+**Before you start**, everyone on the team needs a spekterm that knows about more than one server. An older one keeps
+using the primary only and never receives what is sent through a secondary (it expires after 30 days).
+
+**Adding a secondary**
+
+1. Upgrade the primary to 0.5.0 or later.
+2. Make a secret for the secondary: `spekterm-server-admin peer secret`. Each secondary gets its own.
+3. On the new machine, start the server on an **empty** data directory — never a copy of another server's data or
+   settings — with its own `PUBLIC_URL` and certificate, and:
+
+   ```
+   PEER_ROLE=secondary
+   PEER_URL=wss://<the primary's address>
+   PEER_FP=<the primary's certificate fingerprint, when it is pinned>
+   PEER_SECRET=<the secret from step 2>
+   ```
+
+   It must be able to reach the primary, and teammates must be able to reach it, as they reach the primary.
+4. On the primary, add the next number and restart it:
+
+   ```
+   PEER_ROLE=primary
+   PEER_1_URL=wss://<the secondary's address>
+   PEER_1_FP=<the secondary's certificate fingerprint, when it is pinned>
+   PEER_1_SECRET=<the same secret>
+   ```
+
+The secondary takes the team from the primary. The first time it links, the primary closes every spekterm connection
+once; each reconnects within seconds and starts using the secondary too.
+
+**Checking.** `spekterm-server-admin peer status` shows the role, the team, each link (linked or not, the last
+exchange, the last error) and how many handoffs wait on this server. After `device revoke`, `member remove`,
+`member rename` or `team name`, the command line says which servers have not heard of the change yet.
+
+**Taking a secondary away**, in this order:
+
+1. Keep it running until `peer status` on it shows no pending handoffs.
+2. Remove its `PEER_n_*` from the primary (renumber the later ones so there is no gap) and restart the primary.
+   spekterm stops using it.
+3. Stop it.
+
+Done the other way round, what it still holds can only expire.
+
+**Restoring a server from a backup.** Start it as usual. A restored primary gets back the members and devices added
+after the backup from its secondaries, and until every secondary has given back what it holds it tells unknown
+devices to try again later instead of refusing them. If someone joined the restored primary with the handle of a
+member it lost, the servers stop sharing and log the handle; remove one of the two members on either server and they
+continue.

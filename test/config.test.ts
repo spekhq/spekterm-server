@@ -12,6 +12,7 @@ test('defaults', () => {
     relay: false,
     relayMaxTunnels: 32,
     relayKibPerSecond: 512,
+    peer: null,
   })
 })
 
@@ -36,6 +37,7 @@ test('all variables', () => {
     relay: true,
     relayMaxTunnels: 8,
     relayKibPerSecond: 0,
+    peer: null,
   })
 })
 
@@ -81,4 +83,58 @@ test('relay settings: values and bounds', () => {
   assert.equal(loadConfig({ RELAY_KIB_PER_SECOND: '1048576' }).relayKibPerSecond, 1048576)
   assert.throws(() => loadConfig({ RELAY_KIB_PER_SECOND: '1048577' }), named('RELAY_KIB_PER_SECOND'))
   assert.throws(() => loadConfig({ RELAY_KIB_PER_SECOND: '-1' }), named('RELAY_KIB_PER_SECOND'))
+})
+
+const S1 = 'a'.repeat(32)
+const S2 = 'b'.repeat(32)
+const FP = 'ab'.repeat(32)
+
+function refuses(env: Record<string, string>, variable: string): void {
+  assert.throws(() => loadConfig(env), (e: unknown) => e instanceof ConfigError && e.variable === variable)
+}
+
+test('peers: a secondary', () => {
+  const config = loadConfig({ PUBLIC_URL: 'wss://b.example', PEER_ROLE: 'secondary', PEER_URL: 'wss://a.example:8443/', PEER_FP: FP, PEER_SECRET: S1 })
+  assert.deepEqual(config.peer, { role: 'secondary', primary: { url: 'wss://a.example:8443', fp: FP.toUpperCase(), secret: S1 } })
+})
+
+test('peers: a primary with two secondaries', () => {
+  const config = loadConfig({
+    PUBLIC_URL: 'wss://a.example', PEER_ROLE: 'primary',
+    PEER_1_URL: 'wss://b.example', PEER_1_SECRET: S1,
+    PEER_2_URL: 'wss://c.example', PEER_2_FP: FP, PEER_2_SECRET: S2,
+  })
+  assert.deepEqual(config.peer, {
+    role: 'primary',
+    secondaries: [
+      { number: 1, url: 'wss://b.example', fp: null, secret: S1 },
+      { number: 2, url: 'wss://c.example', fp: FP.toUpperCase(), secret: S2 },
+    ],
+  })
+})
+
+test('peers: refusals name their variable', () => {
+  const primary = { PUBLIC_URL: 'wss://a.example', PEER_ROLE: 'primary' }
+  const secondary = { PUBLIC_URL: 'wss://b.example', PEER_ROLE: 'secondary', PEER_URL: 'wss://a.example' }
+  refuses({ ...secondary }, 'PEER_SECRET')
+  refuses({ PEER_URL: 'wss://a.example' }, 'PEER_ROLE')
+  refuses({ PEER_2_URL: 'wss://a.example' }, 'PEER_ROLE')
+  refuses({ PEER_ROLE: 'primary', PEER_1_URL: 'wss://b.example', PEER_1_SECRET: S1 }, 'PUBLIC_URL')
+  refuses({ ...secondary, PEER_URL: 'wss://b.example', PEER_SECRET: S1 }, 'PEER_URL')
+  refuses({ ...primary, PEER_1_URL: 'wss://b.example', PEER_1_SECRET: S1, PEER_3_URL: 'wss://d.example', PEER_3_SECRET: S2 }, 'PEER_3_URL')
+  refuses({ ...primary, PEER_1_URL: 'wss://b.example', PEER_1_SECRET: S1, PEER_2_URL: 'wss://c.example', PEER_2_SECRET: S1 }, 'PEER_2_SECRET')
+  refuses({ ...primary, PEER_1_URL: 'wss://b.example', PEER_1_SECRET: S1, PEER_2_URL: 'wss://b.example', PEER_2_SECRET: S2 }, 'PEER_2_URL')
+  refuses({ ...primary, PEER_9_URL: 'wss://j.example', PEER_9_SECRET: S1 }, 'PEER_9_URL')
+  refuses({ ...primary, PEER_1_URL: 'wss://b.example', PEER_1_SECRET: S1, PEER_URL: 'wss://x.example' }, 'PEER_URL')
+  refuses({ ...secondary, PEER_SECRET: S1, PEER_1_URL: 'wss://c.example' }, 'PEER_1_URL')
+  refuses({ ...primary, PEER_1_URL: 'wss://b.example' }, 'PEER_1_SECRET')
+  refuses({ ...primary, PEER_1_SECRET: S1 }, 'PEER_1_URL')
+  refuses({ ...primary, PEER_1_FP: FP }, 'PEER_1_URL')
+  refuses({ ...primary }, 'PEER_1_URL')
+  refuses({ ...primary, PEER_1_URL: 'wss://a.example', PEER_1_SECRET: S1 }, 'PEER_1_URL')
+  refuses({ ...secondary, PEER_SECRET: 'short' }, 'PEER_SECRET')
+  refuses({ ...secondary, PEER_SECRET: `${S1} x` }, 'PEER_SECRET')
+  refuses({ ...secondary, PEER_SECRET: S1, PEER_FP: 'AB' }, 'PEER_FP')
+  refuses({ ...secondary, PEER_SECRET: S1, PEER_ROLE: 'backup' }, 'PEER_ROLE')
+  refuses({ ...secondary, PEER_SECRET: S1, PEER_URL: 'https://a.example' }, 'PEER_URL')
 })

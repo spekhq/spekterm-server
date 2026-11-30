@@ -19,6 +19,8 @@ import { CLOSE_CODES, MAX_FRAME_BYTES } from './protocol.ts'
 import { type Clock, getTeamName, revokedAmong } from './team.ts'
 import { type TlsMaterial, loadTls } from './tls.ts'
 import { Relay, type RelaySettings, type RelayTimings } from './tunnels.ts'
+import type { PeerConfig } from './config.ts'
+import { MAX_PEER_FRAME_BYTES, PEER_PATH, PeerHub, type PeerDialer, type PeerTimings, checkSecondaryStart, teamServers } from './peer.ts'
 
 export const CONNECT_PATH = '/connect'
 export const RELAY_PATH = '/relay'
@@ -39,6 +41,11 @@ export interface ServerOptions {
   relayTimings?: Partial<RelayTimings>
   /** TLS 1.3 cipher preference for a server that serves TLS itself (phone-relay, design D8). */
   preferChaCha?: boolean
+  /**
+   * The team's other servers (server-failover): this server's role and peers, its own address and the pin it
+   * advertises (its self-signed certificate's fingerprint, or null). Absent for a single server.
+   */
+  peer?: { config: PeerConfig; publicUrl: string; ownFingerprint: string | null; timings?: Partial<PeerTimings> }
   /** The `/healthz` check; throws when unhealthy. Defaults to a read of the team table. */
   healthCheck?: () => void
   log?: (message: string) => void
@@ -51,6 +58,8 @@ export interface RunningServer {
   readonly delivery: Delivery
   readonly feed: Feed
   readonly relay: Relay
+  /** The primary's hub or the secondary's dialer; null for a single server. */
+  readonly peers: PeerHub | PeerDialer | null
   /**
    * Runs the maintenance step now: expire overdue handoffs, delete old reports and records, push the changes,
    * truncate the write-ahead log.
@@ -77,8 +86,25 @@ export async function startServer(port: number, options: ServerOptions): Promise
 
   const devices = new Map<string, Connection>()
   const connections = new Set<Connection>()
+  if (options.peer?.config.role === 'secondary') checkSecondaryStart(db)
+  const peers =
+    options.peer === undefined
+      ? null
+      : teamServers(
+          {
+            db,
+            now,
+            log,
+            closeClients(reason) {
+              for (const connection of connections) connection.close(CLOSE_CODES.GOING_AWAY, reason)
+            },
+          },
+          options.peer.config,
+          { url: options.peer.publicUrl, fp: options.peer.ownFingerprint },
+          options.peer.timings,
+        )
   const relay = new Relay(
-    { db, now, log, desktopConnection: (deviceId) => devices.get(deviceId) },
+    { db, now, log, desktopConnection: (deviceId) => devices.get(deviceId), unknownDevice: () => peers?.unknownDevice() ?? 'AUTH_FAILED' },
     {
       enabled: options.relay?.enabled ?? false,
       maxTunnels: options.relay?.maxTunnels ?? DEFAULT_RELAY_MAX_TUNNELS,
@@ -132,6 +158,8 @@ export async function startServer(port: number, options: ServerOptions): Promise
     deviceRevoked(deviceId) {
       relay.deviceRevoked(deviceId)
     },
+    servers: () => peers?.servers() ?? null,
+    unknownDevice: () => peers?.unknownDevice() ?? 'AUTH_FAILED',
   }
 
   const handleRequest = (req: IncomingMessage, res: ServerResponse) => {
@@ -168,12 +196,18 @@ export async function startServer(port: number, options: ServerOptions): Promise
       : createHttpServer(handleRequest)
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME_BYTES })
+  // The peer links carry whole membership snapshots (server-failover, design D5).
+  const peerWss = peers instanceof PeerHub ? new WebSocketServer({ noServer: true, maxPayload: MAX_PEER_FRAME_BYTES }) : null
 
   http.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     socket.on('error', () => {})
     const path = new URL(req.url ?? '/', 'http://x').pathname
     if (path === RELAY_PATH) {
       wss.handleUpgrade(req, socket, head, (ws) => relay.attach(ws))
+      return
+    }
+    if (path === PEER_PATH && peerWss !== null && peers instanceof PeerHub) {
+      peerWss.handleUpgrade(req, socket, head, (ws) => peers.attach(ws))
       return
     }
     if (path !== CONNECT_PATH) {
@@ -236,6 +270,8 @@ export async function startServer(port: number, options: ServerOptions): Promise
     })
   })
 
+  if (peers !== null && 'start' in peers) peers.start()
+
   let closing: Promise<void> | null = null
   return {
     port: (http.address() as AddressInfo).port,
@@ -243,6 +279,7 @@ export async function startServer(port: number, options: ServerOptions): Promise
     delivery,
     feed,
     relay,
+    peers,
     maintain,
     close() {
       closing ??= (async () => {
@@ -253,13 +290,16 @@ export async function startServer(port: number, options: ServerOptions): Promise
         const closed = new Promise<void>((resolve) => http.close(() => resolve()))
         // The relay first: pending phones are closed with 1001 and no answer, not told their desktop left.
         relay.close()
+        peers?.close()
         for (const connection of connections) connection.close(CLOSE_CODES.GOING_AWAY, 'server shutting down')
         // Give peers a moment to complete the closing handshake, then drop whatever is left.
         await new Promise((resolve) => setTimeout(resolve, 200))
         for (const ws of wss.clients) ws.terminate()
+        for (const ws of peerWss?.clients ?? []) ws.terminate()
         http.closeAllConnections()
         await closed
         wss.close()
+        peerWss?.close()
         if (db.isOpen) db.close()
       })()
       return closing
@@ -286,13 +326,29 @@ export async function main(env: Record<string, string | undefined> = process.env
     process.stderr.write(`spekterm-server: ${(error as Error).message}\n`)
     process.exit(1)
   }
-  const server = await startServer(config.port, {
-    db,
-    tls,
-    handoffRatePerHour: config.handoffRatePerHour,
-    relay: { enabled: config.relay, maxTunnels: config.relayMaxTunnels, kibPerSecond: config.relayKibPerSecond },
-    preferChaCha: true,
-  })
+  let server: RunningServer
+  try {
+    server = await startServer(config.port, {
+      db,
+      tls,
+      ...(config.peer === null
+        ? {}
+        : { peer: { config: config.peer, publicUrl: config.publicUrl!, ownFingerprint: tls?.selfSigned === true ? tls.fingerprint : null } }),
+      handoffRatePerHour: config.handoffRatePerHour,
+      relay: { enabled: config.relay, maxTunnels: config.relayMaxTunnels, kibPerSecond: config.relayKibPerSecond },
+      preferChaCha: true,
+    })
+  } catch (error) {
+    process.stderr.write(`spekterm-server: ${(error as Error).message}\n`)
+    process.exit(1)
+  }
+  if (config.peer !== null) {
+    defaultLog(
+      config.peer.role === 'primary'
+        ? `primary of ${config.peer.secondaries.length} secondar${config.peer.secondaries.length === 1 ? 'y' : 'ies'}: ${config.peer.secondaries.map((s) => s.url).join(', ')}`
+        : `secondary of the primary ${config.peer.primary.url}`,
+    )
+  }
   if (config.relay) {
     defaultLog(
       `relaying phones: at most ${config.relayMaxTunnels} tunnels, ` +

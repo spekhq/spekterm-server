@@ -80,6 +80,7 @@ test('a connected recipient receives the handoff at once', async (t) => {
   const event = await desktop.nextEvent('handoff.incoming', 1000)
   assert.deepEqual(event.d, {
     id: sent.r.handoff.id,
+    clientId: `c${n}`,
     from: { id: alex.member.id, handle: 'alex', displayName: 'ALEX' },
     payload: { enc: 'none', title: 'Billing change', body: 'Please add a refund field.' },
     sentAt: sent.r.handoff.sentAt,
@@ -360,4 +361,17 @@ test('ids have the documented format', async (t) => {
   const joined = joinTeam(db, { code: invite.code, handle: 'kim', displayName: 'Kim', deviceName: 'k' }, Date.now)
   const sent = await send(sender)
   for (const id of [invite.id, joined.member.id, joined.device.id, sent.r.handoff.id]) assert.match(id, ID)
+})
+
+test("handoff.incoming carries the sender's clientId; a resend with it adds no second event (server-failover D10)", async (t) => {
+  const { url, sam, sender } = await team(t)
+  const recipient = await connect(url, sam)
+  t.after(() => recipient.close())
+  const first = await send(sender, 'sam', 'Please add a refund field.', 'c-42')
+  const event = await recipient.nextEvent('handoff.incoming')
+  assert.equal(event.d.clientId, 'c-42')
+  assert.equal(event.d.id, first.r.handoff.id)
+  const again = await send(sender, 'sam', 'Please add a refund field.', 'c-42')
+  assert.equal(again.r.duplicate, true)
+  assert.equal(await recipient.noEvent('handoff.incoming'), true)
 })

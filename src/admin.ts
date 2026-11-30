@@ -2,6 +2,7 @@
  * `spekterm-server-admin` (`admin-cli` spec): the team's only management interface in v1. It works on the
  * data directory directly and may run while the server runs.
  */
+import { randomBytes } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { ConfigError, loadConfig } from './config.ts'
@@ -21,6 +22,7 @@ import {
   setTeamName,
 } from './team.ts'
 import { loadTls } from './tls.ts'
+import { hasAdopted, peerLinkState } from './peer.ts'
 
 const USAGE = `usage: spekterm-server-admin <command>
 
@@ -33,8 +35,10 @@ const USAGE = `usage: spekterm-server-admin <command>
   member rename <handle> <display name>  change a member's display name
   member remove <handle>                 remove a member and revoke all of their devices
   device revoke <device-id>              revoke one device
+  peer status                            show this server's role and its links to the team's other servers
+  peer secret                            print a new random secret for one secondary's link
 
-Configuration comes from the environment: DATA_DIR, PUBLIC_URL, TLS_CERT, TLS_KEY.`
+Configuration comes from the environment: DATA_DIR, PUBLIC_URL, TLS_CERT, TLS_KEY, PEER_*.`
 
 class UsageError extends Error {}
 
@@ -61,6 +65,37 @@ export function inviteLink(publicUrl: string, code: string, fingerprint: string 
   return `spekterm://join?${params.toString()}`
 }
 
+/** How old the last exchange with a linked-to server may be before a change is said not to have reached it. */
+export const STALE_EXCHANGE_MS = 2 * 60 * 1000
+
+/**
+ * The note printed after a membership change while some of the servers this one links to have not exchanged lately
+ * (`admin-cli` spec, "Changes other servers have not heard of yet"; server-failover, design D14).
+ */
+export function peerNote(env: Record<string, string | undefined>, db: Database, now: () => number): string[] {
+  const peer = loadConfig(env).peer
+  if (peer === null) return []
+  const stale = (address: string) => {
+    const at = peerLinkState(db, address).lastExchangeAt
+    return at === null || now() - at > STALE_EXCHANGE_MS
+  }
+  if (peer.role === 'primary') {
+    const behind = peer.secondaries.filter((s) => stale(s.url)).map((s) => `secondary ${s.number} (${s.url})`)
+    if (behind.length === 0) return []
+    return [
+      `note: ${behind.join(', ')} ${behind.length === 1 ? 'has' : 'have'} not heard of this change yet; ` +
+        `${behind.length === 1 ? 'it learns' : 'they learn'} of it when ${behind.length === 1 ? 'it next reaches' : 'they next reach'} this server. ` +
+        'Running the same command there applies it now.',
+    ]
+  }
+  if (!stale(peer.primary.url)) return []
+  return [
+    `note: the primary (${peer.primary.url}) has not heard of this change yet, and the other secondaries learn of it ` +
+      'through the primary; they learn of it when the primary next reaches this server. ' +
+      'Running the same command on the primary and on each other secondary applies it now.',
+  ]
+}
+
 function withDatabase<T>(env: Record<string, string | undefined>, fn: (db: Database) => T): T {
   const db = openDataDir(loadConfig(env).dataDir)
   try {
@@ -85,7 +120,9 @@ export function run(argv: string[], env: Record<string, string | undefined>, io:
           io.out(withDatabase(env, getTeamName))
         } else {
           const [name] = positional(rest, 1, 'one team name (quote it if it has spaces)')
-          io.out(`team name set to "${withDatabase(env, (db) => setTeamName(db, name))}"`)
+          const [set, note] = withDatabase(env, (db) => [setTeamName(db, name, now), peerNote(env, db, now)] as const)
+          io.out(`team name set to "${set}"`)
+          for (const line of note) io.out(line)
         }
         return 0
       }
@@ -97,6 +134,9 @@ export function run(argv: string[], env: Record<string, string | undefined>, io:
         })
         if (positionals.length > 0) throw new UsageError(`unexpected argument "${positionals[0]}"`)
         const config = loadConfig(env)
+        if (config.peer?.role === 'secondary') {
+          throw new ConfigError('PEER_ROLE', 'invites are created on the primary; this server is a secondary')
+        }
         if (config.publicUrl === null) {
           throw new ConfigError('PUBLIC_URL', 'must be set to the wss:// address clients use, so the invite can tell them where to connect')
         }
@@ -151,20 +191,57 @@ export function run(argv: string[], env: Record<string, string | undefined>, io:
       }
       case 'member rename': {
         const [handle, displayName] = positional(rest, 2, 'a handle and a display name')
-        const member = withDatabase(env, (db) => renameMember(db, handle!, displayName))
+        const [member, note] = withDatabase(env, (db) => [renameMember(db, handle!, displayName, now), peerNote(env, db, now)] as const)
         io.out(`${member.handle} is now "${member.displayName}"`)
+        for (const line of note) io.out(line)
         return 0
       }
       case 'member remove': {
         const [handle] = positional(rest, 1, 'a handle')
-        const revoked = withDatabase(env, (db) => removeMember(db, handle!, now))
+        const [revoked, note] = withDatabase(env, (db) => [removeMember(db, handle!, now), peerNote(env, db, now)] as const)
         io.out(`${handle} removed; ${revoked.length} device(s) revoked`)
+        for (const line of note) io.out(line)
         return 0
       }
       case 'device revoke': {
         const [id] = positional(rest, 1, 'a device id')
-        withDatabase(env, (db) => revokeDevice(db, id!, now))
+        const note = withDatabase(env, (db) => {
+          revokeDevice(db, id!, now)
+          return peerNote(env, db, now)
+        })
         io.out(`device ${id} revoked`)
+        for (const line of note) io.out(line)
+        return 0
+      }
+      case 'peer secret': {
+        positional(rest, 0, 'no arguments')
+        io.out(randomBytes(32).toString('base64url'))
+        return 0
+      }
+      case 'peer status': {
+        positional(rest, 0, 'no arguments')
+        const peer = loadConfig(env).peer
+        if (peer === null) {
+          io.out('this server has no peers (PEER_ROLE is not set)')
+          return 0
+        }
+        withDatabase(env, (db) => {
+          const teamId = (db.prepare('SELECT team_id FROM team WHERE id = 1').get() as { team_id: string }).team_id
+          const pending = (db.prepare("SELECT count(*) AS n FROM handoffs WHERE status = 'pending'").get() as { n: number }).n
+          io.out(`role ${peer.role}; team ${teamId}`)
+          const describe = (label: string, address: string, linked: boolean) => {
+            const state = peerLinkState(db, address)
+            io.out(`${label} ${address}: ${linked ? 'linked' : 'not linked'}`)
+            io.out(`    last exchange ${state.lastExchangeAt === null ? 'none' : iso(state.lastExchangeAt)}`)
+            io.out(`    last error ${state.lastError === null ? 'none' : `${iso(state.lastErrorAt)} ${state.lastError}`}`)
+          }
+          if (peer.role === 'primary') {
+            for (const s of peer.secondaries) describe(`secondary ${s.number}`, s.url, peerLinkState(db, s.url).linked)
+          } else {
+            describe('primary', peer.primary.url, hasAdopted(db))
+          }
+          io.out(`${pending} handoff(s) pending on this server`)
+        })
         return 0
       }
       case 'help':

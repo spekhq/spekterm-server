@@ -32,6 +32,8 @@ export const ERROR_CODES = [
   'DESKTOP_REFUSED',
   'RELAY_BUSY',
   'TUNNEL_UNKNOWN',
+  'DEVICE_NOT_SYNCED',
+  'PEER_MISMATCH',
   'INTERNAL',
 ] as const
 
@@ -52,6 +54,7 @@ export const PRE_AUTH_ERROR_CODES: readonly ErrorCode[] = [
   'INVITE_EXPIRED',
   'INVITE_USED',
   'HANDLE_TAKEN',
+  'DEVICE_NOT_SYNCED',
   'INTERNAL',
 ]
 
@@ -71,7 +74,22 @@ export const RELAY_ERROR_CODES: readonly ErrorCode[] = [
   'DESKTOP_UNAVAILABLE',
   'DESKTOP_REFUSED',
   'AUTH_FAILED',
+  'DEVICE_NOT_SYNCED',
   'TUNNEL_UNKNOWN',
+  'INTERNAL',
+]
+
+/**
+ * The codes that can answer `peer.hello` or `peer.state` on `/peer` (server-failover). The protocol document's
+ * section on more than one server lists them.
+ */
+export const PEER_ERROR_CODES: readonly ErrorCode[] = [
+  'BAD_FRAME',
+  'BAD_PARAMS',
+  'UNKNOWN_OPERATION',
+  'UNSUPPORTED_VERSION',
+  'AUTH_FAILED',
+  'PEER_MISMATCH',
   'INTERNAL',
 ]
 

@@ -22,8 +22,8 @@ export interface ServerProcess {
 }
 
 /** Starts `src/server.ts` and waits until it logs that it is listening. */
-export async function spawnServer(env: Record<string, string>, nodeArgs: string[] = []): Promise<ServerProcess> {
-  const port = await freePort()
+export async function spawnServer(env: Record<string, string>, nodeArgs: string[] = [], chosenPort?: number): Promise<ServerProcess> {
+  const port = chosenPort ?? (await freePort())
   const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', ...nodeArgs, SERVER_ENTRY], {
     env: { ...process.env, PORT: String(port), ...env },
     stdio: ['ignore', 'pipe', 'pipe'],

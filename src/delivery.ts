@@ -24,7 +24,14 @@ export interface DeliveryTarget {
 export type CloseReason = 'replaced' | 'other'
 
 export function incomingEvent(offer: Offer) {
-  return { id: offer.id, from: offer.from, payload: offer.payload, sentAt: offer.sentAt, expiresAt: offer.expiresAt }
+  return {
+    id: offer.id,
+    clientId: offer.clientId,
+    from: offer.from,
+    payload: offer.payload,
+    sentAt: offer.sentAt,
+    expiresAt: offer.expiresAt,
+  }
 }
 
 export class Delivery {

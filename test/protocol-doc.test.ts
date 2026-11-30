@@ -2,7 +2,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { ERROR_CODES, PRE_AUTH_ERROR_CODES, RELAY_ERROR_CODES } from '../src/errors.ts'
+import { ERROR_CODES, PEER_ERROR_CODES, PRE_AUTH_ERROR_CODES, RELAY_ERROR_CODES } from '../src/errors.ts'
+import { PEER_OPERATIONS } from '../src/peer.ts'
 import { CLOSE_CODES, EVENT_KINDS, OPERATIONS } from '../src/protocol.ts'
 import { RELAY_OPERATIONS } from '../src/tunnels.ts'
 
@@ -62,5 +63,17 @@ test('every relay error has a client action', () => {
   const table = section('### 13.6 What the phone and the desktop do')
   for (const code of RELAY_ERROR_CODES) {
     assert.match(table, new RegExp(`^\\|[^\\n]*\`${code}\``, 'm'), `no relay client action for ${code}`)
+  }
+})
+
+test('peer operations: section 14 and the /peer registry agree', () => {
+  const documented = [...section('## 14. More than one server').matchAll(/^### `([^`]+)`$/gm)].map((m) => m[1]!)
+  diff('peer operations', documented, PEER_OPERATIONS)
+})
+
+test('every peer error code is named in section 14', () => {
+  const text = section('## 14. More than one server')
+  for (const code of PEER_ERROR_CODES.filter((c) => !['BAD_FRAME', 'BAD_PARAMS', 'UNKNOWN_OPERATION', 'INTERNAL'].includes(c))) {
+    assert.ok(text.includes(`\`${code}\``), `section 14 does not name ${code}`)
   }
 })

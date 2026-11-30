@@ -5,7 +5,7 @@
  * inside it, because the admin command line writes the same database from another process.
  */
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { type Database, nextSeq, writeTransaction } from './db.ts'
+import { type Database, bumpMembership, nextSeq, writeTransaction } from './db.ts'
 import { ProtocolError, badParams } from './errors.ts'
 
 export type Clock = () => number
@@ -34,7 +34,7 @@ export interface DeviceInfo {
 
 /** What a device is told about itself when it joins or authenticates. */
 export interface Identity {
-  team: { name: string }
+  team: { id: string; name: string }
   member: MemberInfo & { deviceCount: number }
   device: DeviceInfo
 }
@@ -116,9 +116,27 @@ export function getTeamName(db: Database): string {
   return (db.prepare('SELECT name FROM team WHERE id = 1').get() as { name: string }).name
 }
 
-export function setTeamName(db: Database, value: unknown): string {
+/** The team's stable id and name (server-failover, design D7). */
+export function getTeam(db: Database): { id: string; name: string } {
+  const row = db.prepare('SELECT team_id, name FROM team WHERE id = 1').get() as { team_id: string; name: string }
+  return { id: row.team_id, name: row.name }
+}
+
+/**
+ * The time a rename records: the later of now and just after the previous change of that name, so a rename made
+ * after this server learned of an earlier one wins whatever its clock says (server-failover, design D5).
+ */
+export function renameTime(now: number, previous: number): number {
+  return Math.max(now, previous + 1)
+}
+
+export function setTeamName(db: Database, value: unknown, now: Clock = Date.now): string {
   const name = validateName(value, 'name')
-  writeTransaction(db, () => db.prepare('UPDATE team SET name = ? WHERE id = 1').run(name))
+  writeTransaction(db, () => {
+    const { name_at } = db.prepare('SELECT name_at FROM team WHERE id = 1').get() as { name_at: number }
+    db.prepare('UPDATE team SET name = ?, name_at = ? WHERE id = 1').run(name, renameTime(now(), name_at))
+    bumpMembership(db)
+  })
   return name
 }
 
@@ -163,7 +181,7 @@ export function identityOf(db: Database, deviceId: string): Identity | undefined
     | undefined
   if (row === undefined) return undefined
   return {
-    team: { name: getTeamName(db) },
+    team: getTeam(db),
     member: {
       id: row.member_id,
       handle: row.handle,
@@ -402,14 +420,30 @@ export function join(db: Database, params: JoinParams, now: Clock): JoinResult {
       'INSERT INTO devices (id, member_id, name, secret_hash, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)',
     ).run(deviceId, memberId, deviceName, sha256(deviceSecret), at, at)
     db.prepare('UPDATE invites SET used_at = ?, used_by_device_id = ? WHERE id = ?').run(at, deviceId, invite.id)
+    bumpMembership(db)
     return { ...identityOf(db, deviceId)!, deviceSecret }
   })
 }
 
+/**
+ * How a server answers a device id it does not know: `AUTH_FAILED` on a single server, `DEVICE_NOT_SYNCED` where the
+ * device may exist on another of the team's servers and not have reached this one yet (server-failover, design D8).
+ */
+export type UnknownDeviceCode = 'AUTH_FAILED' | 'DEVICE_NOT_SYNCED'
+
 /** Checks a device credential and records the device as seen. */
-export function authenticate(db: Database, deviceId: unknown, deviceSecret: unknown, now: Clock): Identity {
+export function authenticate(
+  db: Database,
+  deviceId: unknown,
+  deviceSecret: unknown,
+  now: Clock,
+  unknownDevice: UnknownDeviceCode = 'AUTH_FAILED',
+): Identity {
   const failed = () => new ProtocolError('AUTH_FAILED', 'this device is not on the team')
   if (typeof deviceId !== 'string' || typeof deviceSecret !== 'string') throw failed()
+  if (unknownDevice === 'DEVICE_NOT_SYNCED' && db.prepare('SELECT 1 AS ok FROM devices WHERE id = ?').get(deviceId) === undefined) {
+    throw new ProtocolError('DEVICE_NOT_SYNCED', 'this server has not learned of this device yet; try again later')
+  }
   const row = db
     .prepare(
       `SELECT d.secret_hash FROM devices d JOIN members m ON m.id = d.member_id
@@ -431,21 +465,33 @@ export function touchDevice(db: Database, deviceId: string, now: Clock): void {
 // ---------------------------------------------------------------------------------------------------------
 // Changing and ending access
 
-export function renameDevice(db: Database, deviceId: string, value: unknown): DeviceInfo {
+export function renameDevice(db: Database, deviceId: string, value: unknown, now: Clock = Date.now): DeviceInfo {
   const name = validateName(value, 'name')
   return writeTransaction(db, () => {
-    const result = db.prepare('UPDATE devices SET name = ? WHERE id = ? AND revoked_at IS NULL').run(name, deviceId)
-    if (result.changes === 0) throw new ProtocolError('AUTH_FAILED', 'this device is not on the team')
+    const row = db.prepare('SELECT name_at FROM devices WHERE id = ? AND revoked_at IS NULL').get(deviceId) as
+      | { name_at: number }
+      | undefined
+    if (row === undefined) throw new ProtocolError('AUTH_FAILED', 'this device is not on the team')
+    db.prepare('UPDATE devices SET name = ?, name_at = ? WHERE id = ?').run(name, renameTime(now(), row.name_at), deviceId)
+    bumpMembership(db)
     return { id: deviceId, name }
   })
 }
 
-export function renameMember(db: Database, handle: string, value: unknown): MemberInfo {
+export function renameMember(db: Database, handle: string, value: unknown, now: Clock = Date.now): MemberInfo {
   const displayName = validateName(value, 'displayName')
   return writeTransaction(db, () => {
     const member = activeMemberByHandle(db, handle)
     if (member === undefined) throw new NotFoundError(`no member "${handle}"`)
-    db.prepare('UPDATE members SET display_name = ? WHERE id = ?').run(displayName, member.id)
+    const { display_name_at } = db.prepare('SELECT display_name_at FROM members WHERE id = ?').get(member.id) as {
+      display_name_at: number
+    }
+    db.prepare('UPDATE members SET display_name = ?, display_name_at = ? WHERE id = ?').run(
+      displayName,
+      renameTime(now(), display_name_at),
+      member.id,
+    )
+    bumpMembership(db)
     return { id: member.id, handle: member.handle, displayName }
   })
 }
@@ -456,7 +502,7 @@ export function renameMember(db: Database, handle: string, value: unknown): Memb
  * addressed to them keeps its status but takes a new sequence number, so its sender's devices learn that the
  * recipient left (handoff-return, design D12). Handoffs the member sent are left to be delivered.
  */
-function removeMemberById(db: Database, memberId: string, at: number): void {
+export function removeMemberById(db: Database, memberId: string, at: number): void {
   const addressed = db
     .prepare('SELECT id, status FROM handoffs WHERE recipient_member_id = ? ORDER BY created_at, id')
     .all(memberId) as Array<{ id: string; status: string }>
@@ -480,7 +526,7 @@ function removeMemberById(db: Database, memberId: string, at: number): void {
 }
 
 /** Inside a transaction: deletes a device's relay grants, as its revocation does (phone-relay, design D2). */
-function deleteGrantsOf(db: Database, deviceId: string): void {
+export function deleteGrantsOf(db: Database, deviceId: string): void {
   db.prepare('DELETE FROM relay_grants WHERE device_id = ?').run(deviceId)
 }
 
@@ -493,6 +539,7 @@ export function removeMember(db: Database, handle: string, now: Clock): string[]
       db.prepare('SELECT id FROM devices WHERE member_id = ? AND revoked_at IS NULL').all(member.id) as Array<{ id: string }>
     ).map((d) => d.id)
     removeMemberById(db, member.id, now())
+    bumpMembership(db)
     return devices
   })
 }
@@ -503,6 +550,7 @@ export function revokeDevice(db: Database, deviceId: string, now: Clock): void {
     const result = db.prepare('UPDATE devices SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(now(), deviceId)
     if (result.changes === 0) throw new NotFoundError(`no device "${deviceId}" on the team`)
     deleteGrantsOf(db, deviceId)
+    bumpMembership(db)
   })
 }
 
@@ -516,6 +564,7 @@ export function leave(db: Database, deviceId: string, now: Clock): { memberRemov
     const at = now()
     db.prepare('UPDATE devices SET revoked_at = ? WHERE id = ?').run(at, deviceId)
     deleteGrantsOf(db, deviceId)
+    bumpMembership(db)
     if (deviceCount(db, row.member_id) > 0) return { memberRemoved: false }
     removeMemberById(db, row.member_id, at)
     return { memberRemoved: true }

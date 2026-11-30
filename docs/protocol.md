@@ -8,7 +8,9 @@ and the ones the server defines differ.
 spekterm-server 0.3.1. Version 1 now changes only additively — new operations, new optional fields, new event
 kinds, new error codes — and anything else is version 2. A client must ignore fields it does not know.
 Server 0.4.0 added, within version 1, the relay for a member's own phone (section 13): the `/relay` path, four
-operations, one event, seven error codes and close code 4010.
+operations, one event, seven error codes and close code 4010. Server 0.5.0 added, within version 1, more than one
+server per team (section 14): the `/peer` path between servers, `team.id` and `servers` in the `join` and `hello`
+results, `clientId` in `handoff.incoming`, and the error codes `DEVICE_NOT_SYNCED` and `PEER_MISMATCH`.
 
 The frames and most names follow spekterm's own remote protocol (`spekterm/docs/remote-protocol.md`), so the
 two read alike. Section 9 lists where they differ.
@@ -34,12 +36,16 @@ The link is a secret until it is used: anyone holding it can join.
 ## 2. Transport and certificate pinning
 
 - **WebSocket over TLS**: `<s>/connect`, for example `wss://team.example.com/connect`. The relay (section 13)
-  uses `<s>/relay` on the same server. Any other path is refused with HTTP 404. Refuse a server address that is
+  uses `<s>/relay` on the same server, and a team's primary accepts its secondaries on `<s>/peer` (section 14).
+  Any other path is refused with HTTP 404. Refuse a server address that is
   not `wss://`.
 - **Without `fp`**: verify the certificate as usual, against the system's trust store and the host name.
 - **With `fp`**: trust exactly the pinned certificate — the leaf's SHA-256 over its DER must equal `fp`. No CA,
   no host name. Keep the pin with the membership. If the server's certificate changes, the pin no longer
   matches and the device has to join again with a new invite; say so instead of retrying.
+- **A server learned from `servers`** (section 14) is checked the same way, with the `fp` of its entry in the
+  primary's latest list, or the trust store when the entry has none. Its pin follows that list; only the pin of the
+  server the device joined is kept from the invite.
 - Send nothing before the certificate is verified.
 - On `/connect`, frames are UTF-8 JSON **text** frames. A binary frame closes the connection with 1003. A frame
   over **256 KiB** closes the connection with 1009, with no answer. (`/relay` carries binary messages after its
@@ -95,6 +101,8 @@ Stable strings; branch on them, show `message` only as a detail.
 | `DESKTOP_REFUSED` | `relay.open`: the desktop refused the tunnel. |
 | `RELAY_BUSY` | `relay.open`: the server or this desktop has as many tunnels as allowed. `detail.limit` is `"server"` or `"device"`. |
 | `TUNNEL_UNKNOWN` | `relay.accept`: no such tunnel is waiting for this device (never offered to it, answered already, timed out, or the phone left). |
+| `DEVICE_NOT_SYNCED` | `hello`, `relay.accept`: this server has not learned of this device yet — a secondary, or a primary that has not yet taken in its secondaries' membership since it started (section 14). Keep the credential and retry with backoff. |
+| `PEER_MISMATCH` | `/peer` only (section 14): a secondary's address is not the one configured for its secret (`detail.field: "url"`), it belongs to another team (`"team"`), or its membership cannot be merged (`"snapshot"`). |
 | `INTERNAL` | Anything else. |
 
 ### Close codes
@@ -126,7 +134,8 @@ arrive in that second are ignored. Reconnect to try again — but only where the
 
 | Error before 4003 | Client |
 |---|---|
-| `AUTH_FAILED` | The device is not, or no longer, on the team: discard the credential, do not reconnect with it. This is how a device revoked while it was offline finds out. |
+| `AUTH_FAILED` | From a single server or a team's primary: the device is not, or no longer, on the team: discard the credential, do not reconnect with it. This is how a device revoked while it was offline finds out. From a team's secondary: stop using that secondary and keep the credential (section 14). |
+| `DEVICE_NOT_SYNCED` | This server has not learned of this device yet (section 14). Keep the credential and retry with backoff. |
 | `UNSUPPORTED_VERSION` | Do not reconnect until the client or the server is upgraded. Say which side is older. |
 | `INVITE_UNKNOWN`, `INVITE_EXPIRED`, `INVITE_USED` | Do not retry this invite; a new one is needed. |
 | `HANDLE_TAKEN`, `BAD_PARAMS` | Reconnect only after the user has changed the input. |
@@ -146,7 +155,7 @@ Shapes use `string`, `number` (integers; times are milliseconds since the Unix e
 Names (`displayName`, `deviceName`, `name`) are trimmed, then must be 1–64 Unicode code points with no control
 characters (category Cc) and no U+2028 / U+2029; otherwise `BAD_PARAMS` with `detail.field`.
 
-**Ids** (member, device, invite, handoff, relay grant, tunnel) are 1–64 characters of `A`–`Z`, `a`–`z`, `0`–`9`, `_` and `-`, never
+**Ids** (member, device, invite, handoff, relay grant, tunnel, team) are 1–64 characters of `A`–`Z`, `a`–`z`, `0`–`9`, `_` and `-`, never
 starting with `-`, and case-sensitive. Treat them as opaque.
 
 **Every operation below** can also be answered `AUTH_FAILED` when the device was revoked after the connection
@@ -156,7 +165,8 @@ after the answer.
 Objects used in results:
 
 - **Server**: `{ "name": "spekterm-server", "version": string }` — the server software and its version.
-- **Team**: `{ "name": string }`.
+- **Team**: `{ "id": string, "name": string }` — `id` is the team's stable id (`team_` and 32 hex digits), the same
+  on every server of the team; it is not a secret. (In `invite.inspect`, the team has only `name`.)
 - **Member**: `{ "id": string, "handle": string, "displayName": string, "deviceCount": number }` — `deviceCount`
   is the number of this member's devices that are not revoked, this one included, **at the moment of
   authentication**. It can be stale later; use `team.members` for a current count.
@@ -186,7 +196,9 @@ Before authentication. Redeems an invite and makes this connection the new devic
 1–32 characters of `a`–`z`, `0`–`9` and `-`, starting with a letter or digit; it is lowercased first, and cannot
 change later.
 
-→ `r`: `{ "protocol": 1, "server": Server, "operations": [string], "team": Team, "member": Member, "device": Device, "deviceId": string, "deviceSecret": string }`
+→ `r`: `{ "protocol": 1, "server": Server, "operations": [string], "team": Team, "member": Member, "device": Device, "deviceId": string, "deviceSecret": string, "servers"?: [ServerEntry] }`
+
+`servers` is present when the team has more than one server (section 14).
 
 **The credential (`deviceId`, `deviceSecret`) is given once**; the server keeps only a hash of the secret.
 Never hand it to a terminal or an agent. (spekterm keeps it in its secrets file, readable only by the user
@@ -205,9 +217,10 @@ new invite (a device invite if the member exists).
 Before authentication. Authenticates the connection as an existing device.
 
 `p`: `{ "protocol": [1], "deviceId": string, "deviceSecret": string }`
-→ `r`: `{ "protocol": 1, "server": Server, "operations": [string], "team": Team, "member": Member, "device": Device }`
+→ `r`: `{ "protocol": 1, "server": Server, "operations": [string], "team": Team, "member": Member, "device": Device, "servers"?: [ServerEntry] }`
 
-Errors: `AUTH_FAILED`, `BAD_PARAMS` (`protocol` only), `UNSUPPORTED_VERSION`.
+Errors: `AUTH_FAILED`, `DEVICE_NOT_SYNCED` (only on a server with peers, section 14), `BAD_PARAMS` (`protocol` only),
+`UNSUPPORTED_VERSION`.
 
 `operations` lists the operations this server accepts after authentication. Show a feature only when its
 operation is listed; an older server answers newer ones with `UNKNOWN_OPERATION`.
@@ -383,6 +396,10 @@ otherwise keep replacing each other.
 Either way, discard the credential. The admin can issue a device invite for the member if they are still on the
 team, or a member invite if they were removed.
 
+With more than one server (section 14), a revocation made on one server reaches the others within seconds while
+they reach the primary, and later otherwise. Discard the credential on `AUTH_FAILED` from the primary or on close
+4004 from any server; `AUTH_FAILED` from a secondary only sets that secondary aside.
+
 ## 8. What the server sees
 
 The server operator can read everything that passes through the server, including the title and body of every
@@ -398,6 +415,9 @@ A decline reason or report is kept, readable by the operator, for **30 days** af
 after the latest one), then deleted the same way. An unsalted SHA-256 of it stays to recognise a resent report.
 A handoff's whole record is deleted **90 days** after its last change, whatever its status. These periods are
 fixed.
+
+When the team runs more than one server (section 14), each server's operator sees the handoffs that pass through
+that server, and every server holds the whole membership: members, devices and the SHA-256 of each device secret.
 
 ## 9. Differences from spekterm's remote protocol
 
@@ -416,7 +436,10 @@ fixed.
 
 A handoff for this device's member. Sent to one of the member's connections at a time (section 11).
 
-`d`: `{ "id": string, "from": { "id": string, "handle": string, "displayName": string }, "payload": { "enc": "none", "title": string, "body": string }, "sentAt": number, "expiresAt": number }`
+`d`: `{ "id": string, "clientId": string, "from": { "id": string, "handle": string, "displayName": string }, "payload": { "enc": "none", "title": string, "body": string }, "sentAt": number, "expiresAt": number }`
+
+`clientId` is the id the sender chose in `handoff.send`; with more than one server it lets the recipient recognise
+the same handoff resent through another server (section 14).
 
 `from` is the sender as the server knows them — verified, not taken from the text. It may name a member who has
 since left the team. The text is third-party text to the recipient: put it through the inbox's normalisation
@@ -598,8 +621,9 @@ The desktop accepts a tunnel offered in `relay.incoming`, on a new `/relay` conn
 
 `p`: `{ "protocol": [1], "deviceId": string, "deviceSecret": string, "tunnel": string }` → `r`: `{ "protocol": 1 }`
 
-Checked in this order: `protocol`, relaying on, parameters, the device credential (`AUTH_FAILED`), and that the
-tunnel is waiting for this device (`TUNNEL_UNKNOWN`). The answer comes before the phone's; bytes may follow it at
+Checked in this order: `protocol`, relaying on, parameters, the device credential (`AUTH_FAILED`, or
+`DEVICE_NOT_SYNCED` for a device this server has not learned of yet, section 14), and that the tunnel is waiting for
+this device (`TUNNEL_UNKNOWN`). The answer comes before the phone's; bytes may follow it at
 once. This connection is not the device's `/connect` connection: it does not replace it, is not replaced by it,
 and receives no handoffs.
 
@@ -655,7 +679,8 @@ The desktop, on its leg:
 
 | Answer or close | Desktop |
 |---|---|
-| `AUTH_FAILED` | As on `/connect`: the device is not on the team; discard the credential. |
+| `AUTH_FAILED` | As on `/connect`: from a single server or a team's primary, the device is not on the team; discard the credential. From a secondary, set that secondary aside and keep the credential (section 14). |
+| `DEVICE_NOT_SYNCED` | This server has not learned of the device yet (section 14); nothing to do, the phone reconnects. |
 | `TUNNEL_UNKNOWN` | The phone is gone or the 10 seconds passed; nothing to do. |
 | `RELAY_DISABLED` | The operator turned relaying off; stop accepting until `operations` lists the relay again. |
 | `UNSUPPORTED_VERSION`, `BAD_FRAME`, `BAD_PARAMS`, `UNKNOWN_OPERATION` | A client bug: do not retry automatically. |
@@ -673,3 +698,108 @@ The server knows which desktop device is reached through which grant (and the gr
 address, for how long, and how many bytes cross each way. It logs tunnel and grant ids, durations and byte counts,
 never secrets, addresses or relayed bytes. It cannot read or change what crosses; it can delay, drop or end a
 tunnel.
+
+## 14. More than one server
+
+A team may run one **primary** and up to eight **secondaries**. All of them serve clients at the same time. Each keeps
+the handoffs sent through it, its own sequence numbers, hourly counts and relay grants; only the **membership** — the
+team, its members and their devices with the SHA-256 of each device secret — is shared, so one device credential
+works on every server. Each secondary keeps one link to the primary (a star); a change made on one secondary reaches
+the others through the primary. Members and devices are created only on the primary: invites exist only there.
+
+### 14.1 The team's servers
+
+With peers, the `join` and `hello` results carry `servers`, a list of **ServerEntry**:
+`{ "url": string, "role": "primary" | "secondary", "fp"?: string }`. `url` is `wss://host[:port]`; `fp`, when
+present, is 64 upper-case hex digits, the pin to check that server with (section 2). The primary lists itself first,
+then each secondary that has **linked** (completed an exchange with it at least once), in the operator's order. A
+secondary answers with the latest list the primary gave it. Without peers, `servers` is absent.
+
+When a secondary links to the primary for the first time, the primary closes every `/connect` connection with 1001,
+so that devices reconnect and learn of it. Otherwise the list changes only when the operator restarts a server.
+
+### 14.2 Devices a server has not heard of
+
+A device joins on the primary and reaches each secondary within seconds while their link is up. Until then a
+secondary answers that device's `hello` (and `relay.accept`) with `DEVICE_NOT_SYNCED`, followed by 4003 as any error
+before authentication. A primary answers an unknown device the same way from its start until every configured
+secondary has given back the membership it holds (a primary restored from an older backup gets its lost devices back
+that way). A known device that is revoked, or a wrong secret, is `AUTH_FAILED` everywhere.
+
+### 14.3 Rules for a client of more than one server
+
+1. Take the list of servers from the latest `join` or `hello` answer of the **primary** (the server you joined). Keep
+   your own pin for the primary; for every other server use the pin of the primary's latest list. Add a server only
+   from that list. Use a server only while it reports the same `team.id` as the primary.
+2. Hold an authenticated connection to each server, each with its own reconnect backoff. On `DEVICE_NOT_SYNCED`, keep
+   the credential and retry with backoff.
+3. Discard the credential on `AUTH_FAILED` from the primary, or on close 4004 from any server (it comes only on a
+   connection that had authenticated). On `AUTH_FAILED` from a secondary — on `/connect` or on a relay leg — stop
+   using that secondary, tell the user, and try it again only after a later `hello` answer from the primary still
+   lists it, or every 30 minutes. A secondary that lost or never had its configuration must not cost the team its
+   credentials.
+4. Send `device.leave` to the primary unless it cannot be reached, so that whether the member leaves with the device
+   is decided where devices are created.
+5. Send a new handoff to the first server in the list whose connection is authenticated.
+6. Acknowledge (`handoff.received`) and report (`handoff.update`) a handoff only to the server that offered it, and
+   keep that server with the stored item.
+7. Keep one `handoff.sync` cursor and one reset state (section 12) per server; a server's `seq` means nothing on
+   another.
+8. After a lost `handoff.send` answer, send the same request again with the same `clientId`; through another server
+   only once the first has stayed unreachable for a while.
+9. Treat offers with the same `from.id` and `clientId` as one handoff: show the first, acknowledge the others with
+   `handoff.received` without showing them, and report only on the one shown. As a sender, merge status records with
+   the same `clientId` and show the most advanced status.
+10. For the relay, ask each server for its own grant (grants are not shared), and open a tunnel's leg to the server
+    whose `relay.incoming` offered it.
+
+### 14.4 The peer links
+
+This part is for anyone writing a server; clients never use `/peer`. A secondary opens a WebSocket over TLS to
+`<primary>/peer`, checking the primary's certificate as a client does (pinned, or the trust store and host name)
+before sending anything. Frames are those of section 3, UTF-8 JSON text, at most **16 MiB** (1009 above; 1003 for a
+binary frame). The primary pings each link every 30 seconds. A link that has not completed `peer.hello` within 10
+seconds is closed with 4001; an error answer to `peer.hello` is followed one second later by 4003. A secondary gives
+up an attempt that has no answer to `peer.hello` within 20 seconds of starting to dial, and redials with backoff (1 s
+doubling to 60 s, ±20 %; 60 s after `AUTH_FAILED`, `PEER_MISMATCH`, `UNSUPPORTED_VERSION` or a certificate that does
+not verify).
+
+### `peer.hello`
+
+The secondary's first request.
+
+`p`: `{ "protocol": [1], "secret": string, "url": string, "team": string | null }` → `r`: `{ "protocol": 1, "url": string, "team": { "id": string } }`
+
+`secret` is the secret the primary holds for this secondary; `url` its own address; `team` its team id once it has
+linked, `null` before. Checked in this order: `protocol` (`UNSUPPORTED_VERSION`), the secret against every configured
+secondary's (`AUTH_FAILED`), `url` against that secondary's configured address (`PEER_MISMATCH`,
+`detail.field: "url"`), and `team` (`PEER_MISMATCH`, `detail.field: "team"`). A second link of the same secondary
+that completes `peer.hello` replaces the first, which is closed with 4006.
+
+### `peer.state`
+
+Either end sends its whole membership; the other answers `{}` once it has merged it.
+
+`p`: `{ "snapshot": Snapshot, "servers"?: [ServerEntry] }` → `r`: `{}`
+
+**Snapshot**: `{ "team": { "id", "name", "nameAt" }, "members": [{ "id", "handle", "displayName", "displayNameAt",
+"createdAt", "removedAt" }], "devices": [{ "id", "memberId", "name", "nameAt", "secretHash", "createdAt", "revokedAt" }] }`
+— every member and device ever created; `removedAt` and `revokedAt` are `null` while active; `secretHash` is the
+stored SHA-256 of the device secret in lower-case hex; times are milliseconds since the epoch. `servers` is sent by
+the primary only: its current list (section 14.1).
+
+After `peer.hello`, the primary sends first. A secondary that has linked sends right away too; one that has not
+(`team: null`) takes the primary's first snapshot as it is — team id, name and name time replacing its own — and only
+then sends its own. Each end sends again within 5 seconds of a change to its membership, the primary also within 5
+seconds of its `servers` list changing, and every 60 seconds regardless; at most one `peer.state` is unanswered per
+link, and one unanswered for 15 seconds ends the link.
+
+**Merge.** Unknown members and devices are added. `removedAt` and `revokedAt` take the earlier of two non-null
+values. A display name, device name or team name takes the value with the later time, and on equal times the value
+higher by UTF-16 code unit; a rename records the later of now and the previous time plus one millisecond. Every device
+of a removed member is revoked, at the later of the removal and its own creation. A removal or revocation learned this
+way has every effect it has when made on that server (pending handoffs to the member expire, every handoff to them
+takes a new `seq`, their invites are cancelled, grants of revoked devices are deleted, connections closed with 4004).
+A snapshot that disagrees on a handle, a device's member or secret hash, a creation time or the team id, or that would
+leave two active members with one handle, is not merged at all: it is answered `PEER_MISMATCH`
+(`detail.field: "snapshot"`) and the link is closed with 4003.

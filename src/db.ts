@@ -140,6 +140,27 @@ export const MIGRATIONS: readonly string[] = [
   );
   CREATE INDEX relay_grants_device ON relay_grants (device_id);
   `,
+  // 5: more than one server per team (server-failover, design D15). The team id of an existing team is derived from
+  // its earliest member, so upgrading the same data twice gives the same id (design D7); an empty team gets a random one.
+  `
+  ALTER TABLE team ADD COLUMN team_id TEXT;
+  ALTER TABLE team ADD COLUMN name_at INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE team ADD COLUMN linked INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE team ADD COLUMN servers TEXT;
+  UPDATE team SET team_id = coalesce(
+    (SELECT 'team_' || substr(id, 3) FROM members ORDER BY created_at, id LIMIT 1),
+    'team_' || lower(hex(randomblob(16))));
+  ALTER TABLE members ADD COLUMN display_name_at INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE devices ADD COLUMN name_at INTEGER NOT NULL DEFAULT 0;
+  INSERT INTO counters (name, value) VALUES ('membership_version', 0);
+  CREATE TABLE peer_links (
+    address TEXT PRIMARY KEY,
+    linked INTEGER NOT NULL DEFAULT 0,
+    last_exchange_at INTEGER,
+    last_error TEXT,
+    last_error_at INTEGER
+  );
+  `,
 ]
 
 export const SCHEMA_VERSION = MIGRATIONS.length
@@ -231,6 +252,16 @@ export function nextSeq(db: Database): number {
     value: number
   }
   return row.value
+}
+
+/** Inside a write transaction: records that the membership changed, so the peer links send it (design D6). */
+export function bumpMembership(db: Database): void {
+  db.prepare("UPDATE counters SET value = value + 1 WHERE name = 'membership_version'").run()
+}
+
+/** The membership change counter (design D6). */
+export function membershipVersion(db: Database): number {
+  return (db.prepare("SELECT value FROM counters WHERE name = 'membership_version'").get() as { value: number }).value
 }
 
 /** The highest handoff sequence number given so far. */

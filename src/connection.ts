@@ -8,7 +8,8 @@ import { type ErrorCode, ProtocolError } from './errors.ts'
 import { CLOSE_CODES, OPERATIONS, type OperationContext, parseFrame } from './protocol.ts'
 import type { CloseReason, DeliveryTarget } from './delivery.ts'
 import type { FeedTarget } from './feed.ts'
-import { type Clock, type Identity, isDeviceActive, touchDevice } from './team.ts'
+import { type Clock, type Identity, type UnknownDeviceCode, isDeviceActive, touchDevice } from './team.ts'
+import type { ServerEntry } from './peer.ts'
 
 export interface Timings {
   /** How long a connection may stay unauthenticated. */
@@ -51,6 +52,9 @@ export interface ConnectionHost {
   subscribeStatus(connection: Connection, cursor: number | null): void
   /** An authenticated request was answered (successfully or not); push the status changes it may have made. */
   afterRequest(): void
+  /** The team's servers, or null for a single server (server-failover). */
+  servers(): ServerEntry[] | null
+  unknownDevice(): UnknownDeviceCode
 }
 
 type State = 'pending' | 'refusing' | 'authenticated' | 'closed'
@@ -242,6 +246,8 @@ export class Connection implements DeliveryTarget, FeedTarget {
       grantRevoked: (grantId) => this.#host.grantRevoked(grantId),
       refuseTunnel: (tunnelId) => this.#host.refuseTunnel(this.#deviceId!, tunnelId),
       deviceRevoked: () => this.#host.deviceRevoked(this.#deviceId!),
+      servers: () => this.#host.servers(),
+      unknownDevice: () => this.#host.unknownDevice(),
     }
     let result: unknown
     try {

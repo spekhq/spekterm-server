@@ -392,3 +392,45 @@ test('removing a member revokes devices, cancels invites and hides the member', 
   assert.equal(kept[0]!.removed_at, now())
   assert.throws(() => removeMember(db, 'sam', now), NotFoundError)
 })
+
+test('membership changes move the change counter exactly once and record rename times (server-failover D5, D6)', async (t) => {
+  const { db } = tempDatabase(t)
+  const clock = manualClock()
+  const { membershipVersion } = await import('../src/db.ts')
+  const moved = (fn: () => unknown) => {
+    const before = membershipVersion(db)
+    fn()
+    return membershipVersion(db) - before
+  }
+  let sam!: ReturnType<typeof joinTeam>
+  assert.equal(moved(() => (sam = joinTeam(db, { code: createInvite(db, {}, clock.now).code, handle: 'sam', displayName: 'Sam', deviceName: 'desk' }, clock.now))), 1)
+  const laptop = joinTeam(db, { code: createInvite(db, { memberHandle: 'sam' }, clock.now).code, deviceName: 'laptop' }, clock.now)
+  const alex = joinTeam(db, { code: createInvite(db, {}, clock.now).code, handle: 'alex', displayName: 'Alex', deviceName: 'desk' }, clock.now)
+  clock.advance(1000)
+  assert.equal(moved(() => renameDevice(db, sam.device.id, 'home', clock.now)), 1)
+  assert.equal((db.prepare('SELECT name_at FROM devices WHERE id = ?').get(sam.device.id) as { name_at: number }).name_at, clock.now())
+  assert.equal(moved(() => renameMember(db, 'sam', 'Sam W.', clock.now)), 1)
+  assert.equal((db.prepare('SELECT display_name_at FROM members WHERE id = ?').get(sam.member.id) as { display_name_at: number }).display_name_at, clock.now())
+  assert.equal(moved(() => setTeamName(db, 'Crew', clock.now)), 1)
+  assert.equal((db.prepare('SELECT name_at FROM team').get() as { name_at: number }).name_at, clock.now())
+  assert.equal(moved(() => revokeDevice(db, laptop.device.id, clock.now)), 1)
+  assert.equal(moved(() => leave(db, alex.device.id, clock.now)), 1)
+  assert.equal(moved(() => removeMember(db, 'sam', clock.now)), 1)
+  // Failed or no-op changes move nothing.
+  assert.equal(moved(() => assert.throws(() => renameDevice(db, laptop.device.id, 'x', clock.now))), 0)
+  assert.equal(moved(() => assert.throws(() => revokeDevice(db, laptop.device.id, clock.now), NotFoundError)), 0)
+  assert.equal(moved(() => assert.throws(() => renameMember(db, 'sam', 'Gone', clock.now), NotFoundError)), 0)
+  assert.equal(moved(() => assert.throws(() => setTeamName(db, '', clock.now))), 0)
+})
+
+test('a rename with the clock stepped back still records a later time (server-failover D5)', (t) => {
+  const { db } = tempDatabase(t)
+  const clock = manualClock()
+  const sam = joinTeam(db, { code: createInvite(db, {}, clock.now).code, handle: 'sam', displayName: 'Sam', deviceName: 'desk' }, clock.now)
+  renameDevice(db, sam.device.id, 'first', clock.now)
+  const first = (db.prepare('SELECT name_at FROM devices WHERE id = ?').get(sam.device.id) as { name_at: number }).name_at
+  clock.advance(-10_000)
+  renameDevice(db, sam.device.id, 'second', clock.now)
+  const second = (db.prepare('SELECT name_at FROM devices WHERE id = ?').get(sam.device.id) as { name_at: number }).name_at
+  assert.equal(second, first + 1)
+})

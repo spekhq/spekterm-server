@@ -201,3 +201,120 @@ test('member list shows a desktop\'s relay grants, never their secrets', async (
   )
   assert.equal(listed.stdout.includes(secret), false)
 })
+
+// --- more than one server (server-failover) -------------------------------------------------------------
+
+async function adminRun(args: string[], env: Record<string, string>, now = Date.now) {
+  const { run } = await import('../src/admin.ts')
+  const out: string[] = []
+  const err: string[] = []
+  const status = run(args, env, { out: (l) => out.push(l), err: (l) => err.push(l) }, now)
+  return { status, stdout: out.join('\n'), stderr: err.join('\n') }
+}
+
+const S1 = 'one-'.padEnd(32, '1')
+const S2 = 'two-'.padEnd(32, '2')
+
+function primaryEnv(dir: string) {
+  return {
+    DATA_DIR: dir, PUBLIC_URL: 'wss://a.example', PEER_ROLE: 'primary',
+    PEER_1_URL: 'wss://b.example', PEER_1_SECRET: S1, PEER_2_URL: 'wss://c.example', PEER_2_SECRET: S2,
+  }
+}
+
+function secondaryEnv(dir: string) {
+  return { DATA_DIR: dir, PUBLIC_URL: 'wss://b.example', PEER_ROLE: 'secondary', PEER_URL: 'wss://a.example', PEER_SECRET: S1 }
+}
+
+function recordExchange(dir: string, address: string, at: number, linked = 1) {
+  const db = openDataDir(dir)
+  db.prepare('INSERT INTO peer_links (address, linked, last_exchange_at) VALUES (?, ?, ?) ON CONFLICT (address) DO UPDATE SET linked = excluded.linked, last_exchange_at = excluded.last_exchange_at').run(address, linked, at)
+  db.close()
+}
+
+test('peer status without peers', async (t) => {
+  const { env } = setup(t)
+  const result = await adminRun(['peer', 'status'], env)
+  assert.equal(result.status, 0)
+  assert.match(result.stdout, /no peers/)
+})
+
+test('peer status on a linked secondary shows the primary, the team, the last exchange and the pending handoffs', async (t) => {
+  const { dir } = setup(t)
+  const at = Date.UTC(2026, 10, 30, 10, 0, 0)
+  const db = openDataDir(dir)
+  db.prepare("UPDATE team SET linked = 1, team_id = 'team_0123456789abcdef0123456789abcdef'").run()
+  db.close()
+  recordExchange(dir, 'wss://a.example', at)
+  const result = await adminRun(['peer', 'status'], secondaryEnv(dir), () => at + 20_000)
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /role secondary; team team_0123456789abcdef0123456789abcdef/)
+  assert.match(result.stdout, /primary wss:\/\/a\.example: linked/)
+  assert.match(result.stdout, /last exchange 2026-11-30T10:00:00\.000Z/)
+  assert.match(result.stdout, /0 handoff\(s\) pending on this server/)
+  assert.equal(result.stdout.includes(S1), false)
+})
+
+test('peer status on a primary: one secondary linked, one never heard from', async (t) => {
+  const { dir } = setup(t)
+  const at = Date.UTC(2026, 10, 30, 10, 0, 0)
+  recordExchange(dir, 'wss://b.example', at)
+  const result = await adminRun(['peer', 'status'], primaryEnv(dir), () => at + 60_000)
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /secondary 1 wss:\/\/b\.example: linked\n    last exchange 2026-11-30T10:00:00\.000Z/)
+  assert.match(result.stdout, /secondary 2 wss:\/\/c\.example: not linked\n    last exchange none/)
+  for (const secret of [S1, S2]) assert.equal(result.stdout.includes(secret), false)
+})
+
+test('peer secret prints a new 43-character base64url secret each time', async () => {
+  const a = await adminRun(['peer', 'secret'], {})
+  const b = await adminRun(['peer', 'secret'], {})
+  assert.match(a.stdout, /^[A-Za-z0-9_-]{43}$/)
+  assert.match(b.stdout, /^[A-Za-z0-9_-]{43}$/)
+  assert.notEqual(a.stdout, b.stdout)
+})
+
+test('invite create is refused on a secondary', async (t) => {
+  const { dir } = setup(t)
+  const result = await adminRun(['invite', 'create'], secondaryEnv(dir))
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr, /invites are created on the primary/)
+  const db = openDataDir(dir)
+  assert.equal((db.prepare('SELECT count(*) AS n FROM invites').get() as { n: number }).n, 0)
+  db.close()
+})
+
+test('a revocation while a secondary cannot be reached names it; with every link fresh there is no note', async (t) => {
+  const { dir, db } = setup(t)
+  const sam = seedMember(db(), 'sam')
+  const kim = seedMember(db(), 'kim')
+  const now = Date.now()
+  recordExchange(dir, 'wss://b.example', now - 1_000)
+  recordExchange(dir, 'wss://c.example', now - 60 * 60 * 1000)
+  const stale = await adminRun(['device', 'revoke', sam.device.id], primaryEnv(dir), () => now)
+  assert.equal(stale.status, 0, stale.stderr)
+  assert.match(stale.stdout, /secondary 2 \(wss:\/\/c\.example\) has not heard of this change yet/)
+  assert.match(stale.stdout, /Running the same command there applies it now/)
+  assert.equal(stale.stdout.includes('secondary 1'), false)
+  recordExchange(dir, 'wss://c.example', now - 10_000)
+  const fresh = await adminRun(['device', 'revoke', kim.device.id], primaryEnv(dir), () => now)
+  assert.equal(fresh.stdout.includes('note:'), false)
+  const rename = await adminRun(['member', 'rename', 'sam', 'Sam W.'], primaryEnv(dir), () => now + 3 * 60 * 1000)
+  assert.match(rename.stdout, /note: secondary 1 \(wss:\/\/b\.example\), secondary 2 \(wss:\/\/c\.example\) have not heard/)
+})
+
+test('a revocation on a secondary while the primary is down names the primary and the other secondaries', async (t) => {
+  const { dir, db } = setup(t)
+  const sam = seedMember(db(), 'sam')
+  const now = Date.now()
+  recordExchange(dir, 'wss://a.example', now - 60 * 60 * 1000)
+  const result = await adminRun(['device', 'revoke', sam.device.id], secondaryEnv(dir), () => now)
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /the primary \(wss:\/\/a\.example\) has not heard of this change yet/)
+  assert.match(result.stdout, /the other secondaries learn of it through the primary/)
+  assert.match(result.stdout, /on the primary and on each other secondary applies it now/)
+  const removed = await adminRun(['member', 'remove', 'sam'], secondaryEnv(dir), () => now)
+  assert.match(removed.stdout, /note:/)
+  const named = await adminRun(['team', 'name', 'Crew'], secondaryEnv(dir), () => now)
+  assert.match(named.stdout, /note:/)
+})

@@ -8,6 +8,7 @@ import {
   type Clock,
   type Identity,
   authenticate,
+  type UnknownDeviceCode,
   inspectInvite,
   join,
   leave,
@@ -17,6 +18,7 @@ import {
 import { acknowledge, sendHandoff, syncSent, updateStatus, validateSend, validateUpdate } from './handoffs.ts'
 import { createGrant, listGrants, revokeGrant, validateId } from './relay.ts'
 import { SERVER_NAME, SERVER_VERSION } from './version.ts'
+import type { ServerEntry } from './peer.ts'
 
 /** Protocol versions this server speaks. */
 export const PROTOCOL_VERSIONS: readonly number[] = [1]
@@ -113,6 +115,10 @@ export interface OperationContext {
   refuseTunnel(tunnelId: string): void
   /** This device was revoked: end its tunnels, settling pending ones first. */
   deviceRevoked(): void
+  /** The team's servers for `join` and `hello`, or null for a single server (server-failover, design D9). */
+  servers(): ServerEntry[] | null
+  /** How `hello` answers a device this server does not know (server-failover, design D8). */
+  unknownDevice(): UnknownDeviceCode
 }
 
 export interface Operation {
@@ -127,14 +133,16 @@ function server() {
   return { name: SERVER_NAME, version: SERVER_VERSION }
 }
 
-function describe(identity: Identity, protocol: number, relayEnabled: boolean) {
+function describe(identity: Identity, protocol: number, ctx: OperationContext) {
+  const servers = ctx.servers()
   return {
     protocol,
     server: server(),
-    operations: authenticatedOperations(relayEnabled),
+    operations: authenticatedOperations(ctx.relayEnabled),
     team: identity.team,
     member: identity.member,
     device: identity.device,
+    ...(servers === null ? {} : { servers }),
   }
 }
 
@@ -155,22 +163,22 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
         `joined: member ${joined.member.handle} (${joined.member.id}), device "${joined.device.name}" (${joined.device.id})`,
       )
       ctx.authenticateAs(joined)
-      return { ...describe(joined, protocol, ctx.relayEnabled), deviceId: joined.device.id, deviceSecret: joined.deviceSecret }
+      return { ...describe(joined, protocol, ctx), deviceId: joined.device.id, deviceSecret: joined.deviceSecret }
     },
   },
   hello: {
     auth: 'none',
     handler(p, ctx) {
       const protocol = negotiate(p.protocol)
-      const identity = authenticate(ctx.db, p.deviceId, p.deviceSecret, ctx.now)
+      const identity = authenticate(ctx.db, p.deviceId, p.deviceSecret, ctx.now, ctx.unknownDevice())
       ctx.authenticateAs(identity)
-      return describe(identity, protocol, ctx.relayEnabled)
+      return describe(identity, protocol, ctx)
     },
   },
   'device.rename': {
     auth: 'device',
     handler(p, ctx) {
-      const device = renameDevice(ctx.db, ctx.deviceId!, p.name)
+      const device = renameDevice(ctx.db, ctx.deviceId!, p.name, ctx.now)
       ctx.log(`device ${device.id} renamed to "${device.name}"`)
       return { device }
     },
