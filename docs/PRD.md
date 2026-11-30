@@ -1,6 +1,7 @@
 # spekterm-server — Product Requirements
 
-> Status: **approved** · 2026-11-03 · revised 2026-11-06 (relay for one's own phone: §2.4, §7.7, §8.5; under review)
+> Status: **approved** · 2026-11-03 · revised 2026-11-06 (relay for one's own phone: §2.4, §7.7, §8.5) · revised
+> 2026-11-29/30 (more than one server for the same team: §2.5, §7.8, §8.6; under review)
 >
 > This document says what spekterm-server is and why. How it is built (module layout, storage schema, the
 > exact wire format) belongs in `docs/protocol.md` and in the changes that implement it.
@@ -38,6 +39,10 @@ agents and has no access to anyone's repositories.
 When the operator allows it, it is also an optional **blind relay for a member's own phone**: the phone reaches
 its owner's desktop through the server when it cannot reach it directly, with the phone's TLS still ending at
 the desktop (§2.4, §8.5). A direct connection stays the default.
+
+A team that cannot afford its server being down may run **more servers** for the same team: all serve at once, each
+keeps the handoffs sent through it, and they share only who is on the team, so spekterm keeps working through
+whichever answers and nobody joins again (§2.5, §8.6).
 
 ## 2. The problem
 
@@ -103,6 +108,26 @@ The costs, and why it is still optional and second:
 
 The relay does **not** make the phone reachable while spekterm is closed: there is still no push (§4). The
 desktop has to be running and connected to the server.
+
+### 2.5 When the server is down
+
+On 2026-11-27 and 2026-11-28 the first team's server accepted connections but never completed TLS. For two days no
+handoff crossed between teammates, and the phone relay was dead. With one server per team, the server is a single
+point of failure for everything this product does, and replacing it means every member joins again.
+
+More servers on other machines remove that. Of the ways to have them (2026-11-29):
+
+| | What it means | Why not / why |
+|---|---|---|
+| Network only | The same certificate and a copy of the data behind one address that moves | Someone or something must move the address; a copy always lags; no help from the apps. Set aside: it is a network setup, not a product feature |
+| Primary and replica | B copies everything from A and is promoted when A fails | Promotion is either by hand (the outage lasted two days because nobody acted) or automatic, which two machines cannot do safely: neither can tell "the other is down" from "I cannot reach it", and two primaries would split the handoff history |
+| **Independent mailboxes, one membership** | All serve all the time; a handoff stays with the server that took it; only members and devices are shared | Nothing to promote, nothing to switch back, nothing lost; the price is that handoffs waiting on the server that failed wait for it, and spekterm holds a connection to each server |
+
+The third is the one in scope (§8.6). It is how mail servers have long worked: every server accepts, and a message
+stays with the server that took it. A team may run one primary and several secondaries (2026-11-30), each secondary
+linked to the primary only (a star): with a mesh, every secondary would also link to every other, so that a
+revocation could cross while the primary is down, at the cost of a configuration and connections that grow with the
+square of the number of servers.
 ## 3. Goals
 
 - **G1 — Hand work to a person, not to a repository.** The sender addresses a teammate. The recipient decides
@@ -118,6 +143,8 @@ desktop has to be running and connected to the server.
 - **G6 — One's own phone reaches one's own desktop from anywhere**, when the operator allows it and the member
   turns it on: through the server, without a VPN or a port forward, with the phone's TLS still ending at the
   desktop (§2.4).
+- **G7 — The team keeps working while its server is down**, when the operator runs more than one: handoffs and the
+  phone relay go through whichever server answers, and nobody joins again (§2.5, §8.6).
 
 ## 4. Non-goals
 
@@ -130,14 +157,15 @@ desktop has to be running and connected to the server.
 | **Opening a session without the recipient's approval** | A teammate's handoff is third-party text to the recipient (§7.2). |
 | **Handoffs to a group or to "whoever is free"** | v1 addresses one person. Groups raise ownership questions ("who took it?") that should be designed on their own. |
 | **Attachments, diffs, files** | v1 carries text. The recipient's agent works in the recipient's own checkout. |
-| **Federation between servers** | One server is one team. |
+| **Federation between servers** | One team per server, or per group of servers that serve the same team (§8.6). Servers of different teams do not talk to each other. |
+| **Replicating handoffs between a team's servers, or promoting one** | Each server keeps the handoffs sent through it (§2.5, §8.6). A handoff waiting on a server that is down waits for it. |
 | **A web interface for handing off** | spekterm is the client. The server has an admin command line only. |
 
 ## 5. Concepts
 
 | Concept | Meaning |
 |---|---|
-| **Team** | The people who share one server. v1: one server serves one team. |
+| **Team** | The people who share one server, or several (§8.6). It has a stable id. |
 | **Member** | A person on the team, with a display name and a handle unique within the team. |
 | **Admin** | Whoever can run the server's admin command line: creates invites, removes members (§13.1). |
 | **Device** | One spekterm installation signed in as a member. A member may have several (work laptop, home desktop). |
@@ -147,6 +175,7 @@ desktop has to be running and connected to the server.
 | **Report** | The short result the recipient's agent writes when it finishes, sent back to the sender. |
 | **Presence** | Whether a member has a connected device, as far as that member allows others to see. |
 | **Relay grant** | A credential a desktop asks the server for and gives to one of its paired phones, so that phone can ask the server for a tunnel to that desktop. Belongs to the desktop's device; revocable on its own. |
+| **Primary, secondary** | The servers of a team that runs more than one: one primary and up to eight secondaries. Members join on the primary; all serve handoffs and the relay; each secondary keeps a link to the primary to share the membership. |
 | **Tunnel** | One relayed connection: the phone's WebSocket to the server and the desktop's WebSocket to the server, spliced. It carries the phone's TLS to the desktop, which the server cannot read. |
 
 ## 6. How it is used
@@ -208,10 +237,12 @@ sent what**. It therefore sees:
 
 It is **not** trusted to make anyone's spekterm do anything else. The only effects a server can cause on a
 desktop are: an item appears in the inbox, a sent handoff's status changes, the directory and presence
-change, and, when the member turned the relay on, the desktop opens a tunnel back to the same server for one
-of its own grants (§7.7). That list is an allow-list in the protocol (§8.2), and spekterm rejects anything outside it. In
-particular, a server can never open a session, type into a terminal, read a file, or reach the remote-access
-listener on its own (§7.7 for the relay, which the desktop opens itself).
+change, when the member turned the relay on, the desktop opens a tunnel back to the same server for one
+of its own grants (§7.7), the team's primary server names the team's other servers, to which the desktop then
+connects with the same credential (§7.8), and the device stops using a credential that the primary server refuses or
+that any server ends as revoked (§7.8). That list is an allow-list in the protocol (§8.2), and spekterm rejects
+anything outside it. In particular, a server can never open a session, type into a terminal, read a file, or reach the
+remote-access listener on its own (§7.7 for the relay, which the desktop opens itself).
 
 ### 7.2 The recipient: a teammate's handoff is third-party text
 
@@ -270,7 +301,8 @@ The team is small and its members are known, so v1 relies on admin removal, plus
   authenticated connection, and a tunnel opened with it reaches only that device. The desktop hands the grant
   only to phones it has paired, over their authenticated connection. Removing the member, revoking the device,
   or the device leaving ends its grants and tunnels.
-- **The server cannot make the desktop connect elsewhere.** The request for a tunnel carries no address: the
+- **The server cannot make the desktop connect elsewhere** than to the team's servers: the one it joined, and the
+  other servers that one names when the team runs more than one (§7.8). The request for a tunnel carries no address: the
   desktop opens the tunnel to the same server, with the same certificate check, as its team connection, and only
   for a grant it holds.
 - **What a dishonest operator can do with it** is reach the desktop's remote-access TLS endpoint, as anyone on
@@ -278,6 +310,29 @@ The team is small and its members are known, so v1 relies on admin removal, plus
 - **A grant is a credential.** Whoever holds one can ask for tunnels to that desktop (and still has to pass the
   desktop's own authentication). The server stores only a hash; the desktop revokes a phone's grant when it
   unpairs that phone.
+
+### 7.8 More than one server
+
+- **What crosses between them** is the membership only: the team, its members and devices, with the hashes of the
+  device credentials, so one credential works on every server. Never handoff text, reports, invites or relay grants.
+- **Each operator sees** the whole membership and the handoffs that pass through their own server. A team that runs
+  several servers trusts every operator as it trusts one today.
+- **The desktop connects only to servers a trusted server named.** The other servers' addresses and pins come from
+  the server the device joined (the primary), over its checked connection, and each only once it has linked to the
+  primary; nothing else can add a server. A dishonest operator of the primary gains nothing new by naming more: it
+  already holds every credential's hash and can act as any device on its own server. Every named server can offer
+  tunnels like the first (§7.7).
+- **Each server can add devices on the others.** The membership is merged both ways, so whoever controls a secondary,
+  or holds its secret, can add a device to any member on every server. A team trusts all its machines alike.
+- **A broken secondary cannot cost the team its credentials.** spekterm discards a credential only when the primary
+  refuses it or a server ends a connection because the device was revoked; a secondary that lost its configuration
+  or its data is set aside instead.
+- **A revocation reaches the other servers** within seconds while they reach the primary, and when they next do
+  otherwise; the command line says which servers have not heard of it yet, and running the same command there applies
+  it at once. While the primary is down, a revocation made on one secondary does not reach the others until it is
+  back. spekterm stops using a server that refuses the credential, and discards the credential only when the primary
+  refuses it or a server ends a connection because the device was revoked.
+- **Each secondary makes one outbound connection**, to the primary, which the operator configured (§9).
 
 ## 8. The connection between spekterm and the server
 
@@ -344,6 +399,22 @@ The exact format lives in `docs/protocol.md`; the design is in the `phone-relay`
   resumes a terminal and a conversation after reconnecting.
 - **Still no outbound connections.** Both legs of a tunnel connect to the server.
 
+### 8.6 More than one server
+
+The exact format lives in `docs/protocol.md`; the design is in the `server-failover` change.
+
+- **All serve at once.** spekterm holds a connection to each. New handoffs go to the primary while it answers,
+  otherwise to the next server in the team's order; there is no switch to make and none to undo.
+- **A handoff stays with the server that took it**: delivery, acknowledgement, reports and the sender's status all
+  happen there. A handoff waiting on a server that went down waits for it; new ones go through another.
+- **Members join on the primary.** Leaving, renaming and revocation work on every server and reach the others through
+  the primary.
+- **Existing members do nothing.** When a secondary first links, the primary has every desktop reconnect, and each
+  learns the secondary's address and pin and starts using it; the invite link does not change.
+- **The relay** gets a grant on each server; the phone tries the primary's relay, then each secondary's.
+- **The operator adds secondaries** after the team runs a spekterm that knows about more than one server; an older
+  spekterm keeps using the primary only.
+
 ## 9. Operating the server
 
 - **One container**, one data directory (SQLite), one port. Node 22, matching spekterm's toolchain.
@@ -356,7 +427,10 @@ The exact format lives in `docs/protocol.md`; the design is in the `phone-relay`
 - **Upgrades.** The server states the protocol versions it speaks; spekterm says plainly when its version and
   the server's do not meet, instead of failing silently.
 - **No outbound connections** from the server. It accepts connections and makes none; both legs of a relay
-  tunnel connect to it.
+  tunnel connect to it. The one exception: each of a team's secondary servers keeps one connection to its
+  primary (§8.6), to the address the operator configured.
+- **More servers are optional** and off until the operator configures the primary and each secondary for each other.
+  A secondary starts from an empty data directory and takes the team from the primary.
 - **Relaying is off until the operator turns it on**, because it is a different load from handoffs and carries
   members' own traffic (§2.4). Its limits (tunnels in total and per desktop, throughput per tunnel) are settings
   with defaults measured on a small ARM machine. The log shows each tunnel's duration and byte counts, never
@@ -403,12 +477,21 @@ For the relay (§8.5), in spekterm:
   test and the website's "Data and network" page say that, with the setting on, the desktop opens a tunnel to
   the team server when one of its phones asks.
 
+For more than one server (§8.6), in spekterm:
+
+- **The membership holds a list of servers**, learned from the primary, and the desktop keeps a connection to each.
+- **Inbox, Sent list and outbox per server**: an item is acknowledged and reported to the server that delivered it;
+  the Sent list keeps a position per server and shows a handoff resent through another server once.
+- **Settings → Team** shows every server and which are connected.
+- **The relay** asks each server for its own grant per phone and gives the phone all of them.
+
 In spekterm-android:
 
 - **Two paths**: with a grant from its desktop, the phone tries the relay alongside the desktop's own addresses,
   later than them, and shows which path it is on.
 - **Two certificate checks**: the server's (pinned when the team's invite pinned it, otherwise the system's
   trust store) for the outer connection, and the desktop's pin, unchanged, for the TLS inside the tunnel.
+- **More than one server**: keep a grant per server and try the primary's relay, then each secondary's (§8.6).
 
 ## 11. Milestones
 
@@ -419,6 +502,7 @@ In spekterm-android:
 | **M2** | The way back: `taken`, `declined`, `done` with the report; the sender's list and notification. |
 | **M3** | Directory and presence. |
 | **M4** | The phone relay (§8.5): grants, tunnels and limits on the server; the desktop and the phone in their own repositories. |
+| **M5** | More than one server (§8.6): the peer links and shared membership on the server; holding every server in the desktop and the phone, in their own repositories. |
 
 M1 alone already addresses "it was not seen". M2 is what addresses "the sender cannot tell".
 
@@ -433,6 +517,8 @@ M1 alone already addresses "it was not seen". M2 is what addresses "the sender c
 | **Version skew** between desktops and the server. | Versioned protocol, explicit "incompatible" state in spekterm. |
 | **The handoff body reveals more than the sender meant.** | The sender confirms the full text before it is sent (§7.3). |
 | **Relayed streams overload a small server** and slow handoffs for the team. | Off until the operator turns it on; tunnels and throughput capped, with defaults measured on a two-core ARM NAS; handoffs stay on their own connections. |
+| **A team's only server goes down** and nothing crosses until someone fixes it. | Optional additional servers (§8.6). |
+| **A revocation does not reach a server that cannot reach the primary, or, while the primary is down, the other secondaries.** | The command line names the servers that have not heard of it and the same command can be run there; spekterm stops using a server that refuses the credential, and discards it only when the primary refuses it (§7.8). |
 | **The relay widens the desktop's exposure.** | Blind relay, desktop's certificate pinned inside the tunnel, the desktop's own authentication unchanged, off until the member turns it on (§7.7). |
 
 ## 13. Open questions
@@ -477,3 +563,10 @@ None at present.
 - **The phone relay is in scope, as a second path** (2026-11-06; was a v1 non-goal). Direct access stays the
   default; for a member of a team whose operator allows it, the relay is an optional second path to their own
   desktop (§2.4, §8.5). It does not replace direct access and does not add push.
+- **Failover is in the protocol, with independent mailboxes and one membership** (2026-11-29). A team may run more
+  than one server; the apps know them all. Of the architectures weighed (§2.5), network-only failover was set aside as
+  a network setup rather than a product feature, and primary-plus-replica because promotion is either slow by hand or
+  unsafe automatically with two machines. All servers serve at once, each keeps its own handoffs, and only the
+  membership is shared (§8.6).
+- **Any number of servers, in a star** (2026-11-30): one primary and up to eight secondaries, each secondary linked to
+  the primary only. A mesh was weighed and set aside (§2.5).
