@@ -154,9 +154,9 @@ the recipient dismissed SHALL stay `delivered` (PRD §13.1).
 ### Requirement: Change sequence
 
 Every change to a handoff — being sent, delivered, taken, declined, done (including a newer report), expired, or
-its recipient being removed from the team (in any status) — whether made by the server or by the admin command
-line, SHALL give the handoff a new sequence number, a
-positive integer greater than every sequence number given before on this server. A repeated report that
+its recipient being removed from the team (in any status) — whether made by the server, by the admin command
+line, or by a merge of another server's membership (`team-servers`), SHALL give the handoff a new sequence number,
+a positive integer greater than every sequence number given before on this server. A repeated report that
 changes nothing SHALL NOT give a new one. Deleting a report or a record for retention SHALL NOT give one.
 
 #### Scenario: Expired by the admin command line

@@ -110,10 +110,11 @@ SHALL NOT count.
 ### Requirement: Offering to one device at a time
 
 The server SHALL offer each pending handoff to at most one of the recipient's connections at a time, by
-sending it a `handoff.incoming` event with `id`, `from` (`id`, `handle`, `displayName`), `payload` (`enc`,
-`title`, `body`), `sentAt` and `expiresAt`. A connection is **ready** once the answer to its successful `join`
-or `hello` has been sent; events SHALL be sent only to ready connections. Among a recipient's ready
-connections the server SHALL choose the one that became ready most recently. It SHALL offer:
+sending it a `handoff.incoming` event with `id`, `clientId` (the id the sender chose in `handoff.send`), `from`
+(`id`, `handle`, `displayName`), `payload` (`enc`, `title`, `body`), `sentAt` and `expiresAt`. A connection is
+**ready** once the answer to its successful `join` or `hello` has been sent; events SHALL be sent only to ready
+connections. Among a recipient's ready connections the server SHALL choose the one that became ready most recently.
+It SHALL offer:
 
 - when the handoff is sent and a connection of the recipient is ready;
 - when a connection of the recipient becomes ready: every pending handoff not currently offered to another
@@ -130,6 +131,10 @@ connection, if any.
 #### Scenario: Recipient connected
 - **WHEN** Sam's desktop is connected and Alex sends to `sam`
 - **THEN** Sam's desktop receives a `handoff.incoming` event for it within a second
+
+#### Scenario: Sender's id for the handoff
+- **WHEN** Alex sends to `sam` with `clientId` `c-42`
+- **THEN** the `handoff.incoming` event Sam's desktop receives carries `clientId: "c-42"`
 
 #### Scenario: Recipient offline
 - **WHEN** Alex sends to `sam` while no device of Sam's is connected, and Sam's desktop connects an hour later
@@ -240,10 +245,11 @@ handoff SHALL never be offered again.
 ### Requirement: Expiry
 
 A handoff that is still `pending` 30 days after it was sent SHALL become `expired` and SHALL no longer be
-offered. When a member is removed (by the admin, or by leaving from their last device), every handoff pending
-for them SHALL become `expired`. Handoffs a removed member sent and that are still pending SHALL still be
-delivered, naming the removed member in `from`. The server SHALL check for overdue handoffs at least once a
-minute and whenever it is about to offer or record the acknowledgement of one.
+offered. When a member is removed (by the admin, by leaving from their last device, or by a merge of another
+server's membership, `team-servers`), every handoff pending for them on this server SHALL become `expired`. Handoffs
+a removed member sent and that are still pending SHALL still be delivered, naming the removed member in `from`. The
+server SHALL check for overdue handoffs at least once a minute and whenever it is about to offer or record the
+acknowledgement of one.
 
 #### Scenario: Thirty days pass
 - **WHEN** a handoff to Sam has been pending for 30 days and Sam's desktop then connects

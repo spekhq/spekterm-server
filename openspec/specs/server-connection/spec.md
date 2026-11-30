@@ -8,11 +8,11 @@ authenticated, kept alive, replaced and closed, and how its contract is written 
 
 ### Requirement: One WebSocket endpoint
 
-The server SHALL accept WebSocket connections at the path `/connect`, and at `/relay` for relay tunnels
-(`phone-relay`), and SHALL refuse a WebSocket upgrade on any other path with HTTP 404. Messages on `/connect`
-SHALL be UTF-8 JSON text frames. A frame larger than 256 KiB SHALL close the connection with WebSocket close code
-1009 and no answer, and SHALL NOT affect any other connection or the server process. A binary frame on `/connect`
-SHALL close the connection with close code 1003.
+The server SHALL accept WebSocket connections at the path `/connect`, at `/relay` for relay tunnels
+(`phone-relay`), and, on a primary with peers, at `/peer` for the peer link (`team-servers`), and SHALL refuse a
+WebSocket upgrade on any other path with HTTP 404. Messages on `/connect` SHALL be UTF-8 JSON text frames. A frame
+larger than 256 KiB SHALL close the connection with WebSocket close code 1009 and no answer, and SHALL NOT affect any
+other connection or the server process. A binary frame on `/connect` SHALL close the connection with close code 1003.
 
 #### Scenario: Wrong path
 - **WHEN** a client opens a WebSocket to `/ws`
@@ -26,6 +26,10 @@ SHALL close the connection with close code 1003.
 #### Scenario: Relay path
 - **WHEN** a client opens a WebSocket to `/relay`
 - **THEN** the upgrade is accepted, also when relaying is off
+
+#### Scenario: Peer path without peers
+- **WHEN** a client opens a WebSocket to `/peer` on a server without `PEER_ROLE`
+- **THEN** the upgrade is refused with HTTP 404
 
 ### Requirement: Request, answer and event frames
 
@@ -62,7 +66,8 @@ versions can add optional fields without breaking older peers.
 
 ### Requirement: Before authentication
 
-This requirement is about `/connect`; `/relay` has its own single-request rule (`phone-relay`).
+This requirement is about `/connect`; `/relay` has its own single-request rule (`phone-relay`), and so has `/peer`
+(`team-servers`).
 
 Before authentication the server SHALL accept only `invite.inspect`, `join` and `hello`; any other known
 operation SHALL be answered with `NOT_AUTHENTICATED`. If no `join` or `hello` succeeds within 10 seconds of the
@@ -76,7 +81,8 @@ what the client does next depends on the error code of the answer before it:
 
 | Error before 4003 | Client |
 |---|---|
-| `AUTH_FAILED` | The device is not (or no longer) on the team: discard the credential, do not reconnect with it. |
+| `AUTH_FAILED` | From a single server or a team's primary: the device is not (or no longer) on the team: discard the credential, do not reconnect with it. From a team's secondary: stop using that secondary and keep the credential (`team-servers`). |
+| `DEVICE_NOT_SYNCED` | From a secondary, or from a primary that has not yet taken in its secondaries' membership since it started: it has not learned of this device yet. Keep the credential and retry with backoff. |
 | `UNSUPPORTED_VERSION` | Do not reconnect until the client or the server is upgraded. |
 | `INVITE_UNKNOWN`, `INVITE_EXPIRED`, `INVITE_USED` | Do not retry this invite; a new one is needed. |
 | `HANDLE_TAKEN`, `BAD_PARAMS` | Reconnect only after the user has changed the input. |
@@ -152,26 +158,32 @@ answer `INVITE_UNKNOWN`, `INVITE_EXPIRED` or `INVITE_USED` as `join` would.
 
 `join` SHALL carry `protocol`, the invite `code`, the `deviceName`, and for a new-member invite the `handle` and
 `displayName`. On success the result SHALL carry `protocol`, `server` (`name`, `version`), `operations`,
-`team` (`name`), `member` (`id`, `handle`, `displayName`, `deviceCount`), `device` (`id`, `name`), and the
-credential as
-`deviceId` and `deviceSecret`, and the connection SHALL be authenticated as the new device. The credential is
-given only in this answer.
+`team` (`id`, `name`), `member` (`id`, `handle`, `displayName`, `deviceCount`), `device` (`id`, `name`), the
+credential as `deviceId` and `deviceSecret`, and, on a server with peers, `servers` (`team-servers`), and the
+connection SHALL be authenticated as the new device. The credential is given only in this answer. `team.id` is the
+team's stable id, the same on every server of a team; it is not a secret.
 
 #### Scenario: Join then use the connection
 - **WHEN** a join succeeds
 - **THEN** the same connection accepts authenticated operations without a `hello`
 
+#### Scenario: Team id
+- **WHEN** a device joins and later authenticates with `hello`
+- **THEN** both results carry the same `team.id`, matching `^team_[0-9a-f]{32}$`
+
 ### Requirement: Authenticating over the connection
 
 `hello` SHALL carry `protocol`, `deviceId` and `deviceSecret`. For a device that is not revoked and the
-matching secret, the result SHALL carry `protocol`, `server`, `operations`, `team`, `member` and `device` as
-in `join`, without the credential, and the connection SHALL be authenticated as that device. A missing or
-non-string `deviceId` or `deviceSecret`, an unknown or revoked device, or a wrong secret SHALL all be answered
-with `AUTH_FAILED`. The server SHALL record the time of the device's last successful authentication and keep
-it current, at least once every 90 seconds, while the connection stays open. `member.deviceCount` is the
-number of the member's devices that are not revoked, this one included, at the moment of authentication; it
-can be stale later, so a client deciding what leaving will do SHALL use `team.members` (team-directory) right
-before asking the user.
+matching secret, the result SHALL carry `protocol`, `server`, `operations`, `team`, `member`, `device` and, on a
+server with peers, `servers`, as in `join`, without the credential, and the connection SHALL be authenticated as
+that device. A missing or non-string `deviceId` or `deviceSecret`, an unknown or revoked device, or a wrong secret
+SHALL all be answered with `AUTH_FAILED` — except that a server with peers SHALL answer a device it does not know as
+`team-servers` says (`DEVICE_NOT_SYNCED` on a secondary, and on a primary until it has taken in its secondaries'
+membership). The server SHALL record the time of the device's last successful
+authentication and keep it current, at least once every 90 seconds, while the connection stays open.
+`member.deviceCount` is the number of the member's devices that are not revoked, this one included, at the moment of
+authentication; it can be stale later, so a client deciding what leaving will do SHALL use `team.members`
+(team-directory) right before asking the user.
 
 #### Scenario: Revoked device
 - **WHEN** a revoked device sends `hello` with its old credential
@@ -258,11 +270,14 @@ operation the server accepts with its parameters and result, every event the ser
 every error code with its `detail` fields, every close code with what the client should do on it, how to
 recover when a join's answer is lost, the rules a client follows to receive handoffs (requirement "Receiving
 rules for clients" of `handoff-delivery`), the rules a client follows to report statuses and keep its Sent
-list (requirement "Sending rules for clients" of `handoff-status`), and the relay: the `/relay` endpoint, its
+list (requirement "Sending rules for clients" of `handoff-status`), the relay: the `/relay` endpoint, its
 operations, splicing, flow control, how a tunnel ends, what the phone and the desktop do on each error and close
-code, and what the server sees (`phone-relay`), so that a client can be built from it alone.
-A test SHALL fail when the operations (of `/connect` and of `/relay`), the event kinds, the error codes or the
-close codes listed in the document differ from those the server defines.
+code, and what the server sees (`phone-relay`), and more than one server: the `servers` list, which state each server keeps,
+`DEVICE_NOT_SYNCED`, the rules a client follows to hold every server (where to send, where to acknowledge and report,
+a cursor per server, recognising a handoff resent through another server, discarding the credential), and the
+`/peer` links with their operations (`team-servers`), so that a client can be built from it alone.
+A test SHALL fail when the operations (of `/connect`, of `/relay` and of `/peer`), the event kinds, the error codes or
+the close codes listed in the document differ from those the server defines.
 
 #### Scenario: Undocumented operation
 - **WHEN** an operation is added to the server but not to `docs/protocol.md`
@@ -276,12 +291,16 @@ close codes listed in the document differ from those the server defines.
 - **WHEN** an operation is added to the `/relay` endpoint but not to the protocol document's relay section
 - **THEN** the test suite fails, naming the operation
 
+#### Scenario: Undocumented peer operation
+- **WHEN** an operation is added to the `/peer` endpoint but not to the protocol document's section on more than one server
+- **THEN** the test suite fails, naming the operation
+
 ### Requirement: Identifier format
 
-Member, device, invite, handoff, relay grant and tunnel ids SHALL each be 1 to 64 characters of `A`–`Z`, `a`–`z`, `0`–`9`, `_` and
-`-`, and SHALL NOT begin with `-`, so that a client can use them as keys. Ids are case-sensitive.
-`docs/protocol.md` SHALL state this.
+Member, device, invite, handoff, relay grant, tunnel and team ids SHALL each be 1 to 64 characters of `A`–`Z`,
+`a`–`z`, `0`–`9`, `_` and `-`, and SHALL NOT begin with `-`, so that a client can use them as keys. Ids are
+case-sensitive. `docs/protocol.md` SHALL state this.
 
 #### Scenario: Ids from the server
 - **WHEN** a device joins and receives a handoff
-- **THEN** its member id, device id and the handoff id each match `^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$`
+- **THEN** its member id, device id, team id and the handoff id each match `^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$`
