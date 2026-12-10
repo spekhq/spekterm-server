@@ -203,13 +203,17 @@ The 20 most recent handoffs sent through this key, newest first. Read-only.
 Each agent's setup below comes from its own documentation (read 2026-12-10). Each is marked *untried* until it has
 been tried against a real server, and the outcome is recorded here.
 
-**ChatGPT** (developer mode, a custom connector) — *untried.* Create the key with `--chatgpt`, which registers
-ChatGPT's redirect URI `https://chatgpt.com/connector_platform_oauth_redirect`. In the connector, give the MCP
-address, choose OAuth, and enter the client id and client secret. ChatGPT then opens the consent page; press
-Allow. Unconfirmed: whether ChatGPT's interface offers static client credentials for a custom server, and whether
-it asks the user before calling `hand_off`.
+**ChatGPT** (developer mode, a custom connector) — *tried 2026-12-10, works.* Create the key with `--chatgpt`,
+which registers ChatGPT's redirect URI `https://chatgpt.com/connector_platform_oauth_redirect`. In ChatGPT, turn on
+developer mode, create a connector with the MCP address, choose OAuth, and enter the client id and client secret
+(ChatGPT accepts them as static credentials; it does not need dynamic registration). ChatGPT then opens the consent
+page in the browser; press Allow. It handed off, and read the status and the report back with `get_handoff`.
+It called `hand_off` without asking the user first: the only confirmation is the member's own inbox.
+ChatGPT calls from its own servers, so the server needs a certificate from a public authority. Before connecting
+it reads both metadata documents and also asks for `/.well-known/openid-configuration`, which answers 404; that
+is expected. Its requests carried no foreign `Origin` and an `Accept` the server takes.
 
-**Codex** — *untried.* With a bearer key, in `~/.codex/config.toml`:
+**Codex** — *untried*: not tried against a server, and not planned. With a bearer key, in `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.spekterm]

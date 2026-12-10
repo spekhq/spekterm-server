@@ -170,7 +170,7 @@
 
 ## 8. Documentation
 
-- [ ] 8.1 Write `docs/agents.md`, per the "The agents document is the contract of the MCP surface" requirement. Cover:
+- [x] 8.1 Write `docs/agents.md`, per the "The agents document is the contract of the MCP surface" requirement. Cover:
   - the endpoint, the protocol versions and the `Accept` rule;
   - the two key kinds;
   - bearer and OAuth authentication;
@@ -181,8 +181,8 @@
   - what an agent can and cannot see;
   - the warning to issue keys only to members whose spekterm shows the agent label (design D13);
   - how to connect each agent:
-    - ChatGPT and Codex, from tasks 9.1 and 9.2;
-    - Grok's API and Claude Code, from their documentation, marked as untried;
+    - ChatGPT, from task 9.1;
+    - Codex, Grok's API and Claude Code, from their documentation, marked as untried unless tried;
     - Muse, only if 9.3 confirmed it, and otherwise named as untried.
 
   Verify each statement against the `agent-access` spec.
@@ -210,15 +210,10 @@
 These need a server reachable from the internet with `AGENTS=on`. The maintainer's server is reachable, so they run
 after it is upgraded. Record each outcome in `docs/agents.md`.
 
-- [ ] 9.1 Connect ChatGPT with a `--chatgpt` key as static OAuth credentials. Hand off a task to your own spekterm, accept it, let the agent report, and read the report back with `get_handoff`. Record:
+- [x] 9.1 Connect ChatGPT with a `--chatgpt` key as static OAuth credentials. Hand off a task to your own spekterm, accept it, let the agent report, and read the report back with `get_handoff`. Record:
   - whether ChatGPT offered static credentials;
   - whether it asked for confirmation before `hand_off`;
   - the `Accept` its requests carried, and whether they carried `Origin` (from the server's log).
-- [ ] 9.2 Connect Codex twice, handing off once each time:
-  - once with `bearer_token_env_var` and a bearer key;
-  - once with `codex mcp login`, a configured client id and secret, and an `--oauth` key whose redirect URI is Codex's loopback callback.
-
-  Record the callback's exact path, and the `Accept` and `Origin` its requests carried.
 - [x] 9.3 Try Muse Code with a header in its settings, and record whether it connects.
 
 ## 10. Verification
