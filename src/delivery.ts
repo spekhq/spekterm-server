@@ -31,6 +31,8 @@ export function incomingEvent(offer: Offer) {
     payload: offer.payload,
     sentAt: offer.sentAt,
     expiresAt: offer.expiresAt,
+    // Only for a handoff an agent sent through its key (agent-access, design D12).
+    ...(offer.agent === undefined ? {} : { agent: offer.agent }),
   }
 }
 

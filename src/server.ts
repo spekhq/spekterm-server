@@ -9,7 +9,11 @@ import type { Duplex } from 'node:stream'
 import { DEFAULT_CIPHERS } from 'node:tls'
 import { fileURLToPath } from 'node:url'
 import { WebSocketServer } from 'ws'
-import { type Config, ConfigError, DEFAULT_RELAY_KIB_PER_SECOND, DEFAULT_RELAY_MAX_TUNNELS, loadConfig } from './config.ts'
+import { type Config, ConfigError, DEFAULT_RELAY_KIB_PER_SECOND, DEFAULT_RELAY_MAX_TUNNELS, agentAddresses, loadConfig } from './config.ts'
+import { deleteExpiredGrants } from './agents.ts'
+import { isAgentPath, serveAgentRequest } from './agent-http.ts'
+import { McpEndpoint } from './mcp.ts'
+import { OAuthServer } from './oauth.ts'
 import { Connection, type ConnectionHost, DEFAULT_TIMINGS, type Timings } from './connection.ts'
 import { type Database, openDataDir, truncateWal } from './db.ts'
 import { Delivery } from './delivery.ts'
@@ -46,6 +50,13 @@ export interface ServerOptions {
    * advertises (its self-signed certificate's fingerprint, or null). Absent for a single server.
    */
   peer?: { config: PeerConfig; publicUrl: string; ownFingerprint: string | null; timings?: Partial<PeerTimings> }
+  /**
+   * Agents outside spekterm (agent-access): served when given, with the address the MCP and OAuth addresses are
+   * derived from. `refuseDelayMs` (tests) shortens the wait before a refused credential's 401.
+   */
+  agents?: { publicUrl: string; refuseDelayMs?: number }
+  /** How long shutdown waits for HTTP requests in flight (design D16); defaults to 5 seconds. */
+  shutdownGraceMs?: number
   /** The `/healthz` check; throws when unhealthy. Defaults to a read of the team table. */
   healthCheck?: () => void
   log?: (message: string) => void
@@ -60,12 +71,17 @@ export interface RunningServer {
   readonly relay: Relay
   /** The primary's hub or the secondary's dialer; null for a single server. */
   readonly peers: PeerHub | PeerDialer | null
+  /** The OAuth authorization server, when agents are on. */
+  readonly oauth: OAuthServer | null
   /**
    * Runs the maintenance step now: expire overdue handoffs, delete old reports and records, push the changes,
    * truncate the write-ahead log.
    */
   maintain(): { expired: string[]; reportsDeleted: string[]; recordsDeleted: string[]; truncated: boolean }
-  /** Stops accepting, closes every connection with 1001, and closes the database. */
+  /**
+   * Stops accepting, closes every connection with 1001, answers new HTTP requests 503, waits for the HTTP requests
+   * in flight, and closes the database.
+   */
   close(): Promise<void>
 }
 
@@ -162,8 +178,50 @@ export async function startServer(port: number, options: ServerOptions): Promise
     unknownDevice: () => peers?.unknownDevice() ?? 'AUTH_FAILED',
   }
 
+  const agents =
+    options.agents === undefined
+      ? null
+      : (() => {
+          const addresses = agentAddresses(options.agents.publicUrl)
+          const oauth = new OAuthServer({ db, now, log, addresses })
+          const mcp = new McpEndpoint({
+            db,
+            now,
+            log,
+            handoffRatePerHour: options.handoffRatePerHour ?? 30,
+            handoffSent: (handoffId, recipientMemberId) => delivery.onSent(handoffId, recipientMemberId),
+          })
+          return {
+            oauth,
+            host: {
+              db,
+              now,
+              log,
+              addresses,
+              mcp: (request: Request, identity: Parameters<McpEndpoint['serve']>[1]) => mcp.serve(request, identity),
+              oauth: (path: string, request: Request) => oauth.serve(path, request),
+              ...(options.agents.refuseDelayMs === undefined ? {} : { refuseDelayMs: options.agents.refuseDelayMs }),
+            },
+          }
+        })()
+
+  // HTTP requests being served, so shutdown can wait for them (design D16).
+  const inFlight = new Set<Promise<void>>()
+  let stopping = false
+
   const handleRequest = (req: IncomingMessage, res: ServerResponse) => {
+    if (stopping) {
+      res.writeHead(503, { 'content-type': 'text/plain', connection: 'close' })
+      res.end('shutting down\n')
+      return
+    }
     const path = new URL(req.url ?? '/', 'http://x').pathname
+    if (agents !== null && isAgentPath(path)) {
+      const served = serveAgentRequest(agents.host, req, res, path)
+      inFlight.add(served)
+      void served.finally(() => inFlight.delete(served))
+      return
+    }
     if (req.method === 'GET' && path === '/healthz') {
       let healthy = true
       try {
@@ -256,6 +314,13 @@ export async function startServer(port: number, options: ServerOptions): Promise
     const expired = step('expiring handoffs', () => expireOverdue(db, now), (id) => `handoff ${id} expired`)
     const reportsDeleted = step('deleting old reports', () => deleteOldReports(db, now), (id) => `report of handoff ${id} deleted`)
     const recordsDeleted = step('deleting old records', () => deleteOldRecords(db, now), (id) => `record of handoff ${id} deleted`)
+    if (agents !== null) {
+      try {
+        deleteExpiredGrants(db, now)
+      } catch (error) {
+        log(`deleting expired OAuth codes and tokens failed: ${(error as Error).message}`)
+      }
+    }
     feed.publish()
     const truncated = truncateWal(db)
     return { expired, reportsDeleted, recordsDeleted, truncated }
@@ -280,9 +345,11 @@ export async function startServer(port: number, options: ServerOptions): Promise
     feed,
     relay,
     peers,
+    oauth: agents?.oauth ?? null,
     maintain,
     close() {
       closing ??= (async () => {
+        stopping = true
         delivery.closing = true
         feed.closing = true
         clearInterval(sweep)
@@ -296,6 +363,15 @@ export async function startServer(port: number, options: ServerOptions): Promise
         await new Promise((resolve) => setTimeout(resolve, 200))
         for (const ws of wss.clients) ws.terminate()
         for (const ws of peerWss?.clients ?? []) ws.terminate()
+        // HTTP requests in flight (an agent's tool call, a 401 held for a second) finish before the database closes.
+        if (inFlight.size > 0) {
+          let timer: NodeJS.Timeout | undefined
+          await Promise.race([
+            Promise.allSettled([...inFlight]),
+            new Promise((resolve) => (timer = setTimeout(resolve, options.shutdownGraceMs ?? 5_000))),
+          ])
+          clearTimeout(timer)
+        }
         http.closeAllConnections()
         await closed
         wss.close()
@@ -336,6 +412,7 @@ export async function main(env: Record<string, string | undefined> = process.env
         : { peer: { config: config.peer, publicUrl: config.publicUrl!, ownFingerprint: tls?.selfSigned === true ? tls.fingerprint : null } }),
       handoffRatePerHour: config.handoffRatePerHour,
       relay: { enabled: config.relay, maxTunnels: config.relayMaxTunnels, kibPerSecond: config.relayKibPerSecond },
+      ...(config.agents ? { agents: { publicUrl: config.publicUrl! } } : {}),
       preferChaCha: true,
     })
   } catch (error) {
@@ -355,6 +432,7 @@ export async function main(env: Record<string, string | undefined> = process.env
         (config.relayKibPerSecond === 0 ? 'no throughput cap' : `${config.relayKibPerSecond} KiB/s per tunnel and direction`),
     )
   }
+  if (config.agents) defaultLog(`serving agents at ${agentAddresses(config.publicUrl!).mcp}`)
   if (tls === null) {
     defaultLog(`listening on port ${server.port} without TLS; a TLS terminator (reverse proxy) is expected in front`)
   } else {

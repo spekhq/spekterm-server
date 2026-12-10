@@ -7,10 +7,10 @@
  * delivered or expires (handoff-delivery design D7). Every write that changes a handoff gives it a new sequence
  * number (handoff-return design D3, D4).
  */
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { type Database, latestSeq, nextSeq, readTransaction, writeTransaction } from './db.ts'
 import { ProtocolError, badParams } from './errors.ts'
-import { type Clock, newHandoffId } from './team.ts'
+import { type Clock, base32, newHandoffId } from './team.ts'
 
 export const MAX_TITLE_LENGTH = 200
 export const MAX_BODY_LENGTH = 20_000
@@ -25,6 +25,10 @@ export const SYNC_PAGE_RECORDS = 100
 export const SYNC_PAGE_BYTES = 200 * 1024
 const HOUR_MS = 60 * 60 * 1000
 const CLIENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/
+/** An agent's `clientId` (agent-access): the identifier format, so it never begins with `-`. */
+const AGENT_CLIENT_ID_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/
+/** How many handoffs `list_handoffs` answers (agent-access). */
+export const AGENT_LIST_LIMIT = 20
 
 export type HandoffStatus = 'pending' | 'delivered' | 'taken' | 'declined' | 'done' | 'expired'
 export type ReportStatus = 'taken' | 'declined' | 'done'
@@ -57,6 +61,8 @@ export interface Offer {
   payload: Payload
   sentAt: number
   expiresAt: number
+  /** The agent key it came through, for a handoff an agent sent (agent-access, design D12). */
+  agent?: { id: string; name: string }
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -102,6 +108,23 @@ function requestHash(request: SendRequest): Buffer {
 
 // ---------------------------------------------------------------------------------------------------------
 // Sending
+
+/**
+ * Inside a write transaction: refuses a send over the member's hourly rate. The window counts every handoff the
+ * member sent, from any device or agent key.
+ */
+function rateCheck(db: Database, memberId: string, ratePerHour: number, at: number): void {
+  const inWindow = (
+    db
+      .prepare('SELECT created_at FROM handoffs WHERE sender_member_id = ? AND created_at > ? ORDER BY created_at')
+      .all(memberId, at - HOUR_MS) as Array<{ created_at: number }>
+  ).map((r) => r.created_at)
+  if (inWindow.length >= ratePerHour) {
+    // The (n − L + 1)-th oldest must leave the window before one more fits.
+    const retryAt = inWindow[inWindow.length - ratePerHour]! + HOUR_MS
+    throw new ProtocolError('RATE_LIMITED', `at most ${ratePerHour} handoffs an hour`, { retryAt })
+  }
+}
 
 interface RecipientRow {
   id: string
@@ -164,16 +187,7 @@ export function sendHandoff(
     if (recipient.id === sender.memberId) throw new ProtocolError('RECIPIENT_IS_SELF', 'a handoff goes to someone else')
 
     const at = now()
-    const inWindow = (
-      db
-        .prepare('SELECT created_at FROM handoffs WHERE sender_member_id = ? AND created_at > ? ORDER BY created_at')
-        .all(sender.memberId, at - HOUR_MS) as Array<{ created_at: number }>
-    ).map((r) => r.created_at)
-    if (inWindow.length >= ratePerHour) {
-      // The (n − L + 1)-th oldest must leave the window before one more fits.
-      const retryAt = inWindow[inWindow.length - ratePerHour]! + HOUR_MS
-      throw new ProtocolError('RATE_LIMITED', `at most ${ratePerHour} handoffs an hour`, { retryAt })
-    }
+    rateCheck(db, sender.memberId, ratePerHour, at)
 
     const id = newHandoffId()
     const expiresAt = at + HANDOFF_LIFETIME_MS
@@ -206,10 +220,156 @@ export function sendHandoff(
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// Sending from an agent (agent-access, design D10, D12)
+
+export interface AgentSendRequest {
+  /** The agent's own id for this handoff, if it gave one. */
+  clientId: string | undefined
+  title: string
+  body: string
+}
+
+export interface AgentSendResult {
+  handoff: { id: string; status: HandoffStatus; sentAt: number; expiresAt: number; seq: number }
+  recipientMemberId: string
+  duplicate: boolean
+}
+
+/** Checks `hand_off`'s arguments with `handoff.send`'s rules, under the tool's own field names. */
+export function validateAgentSend(args: { title?: unknown; body?: unknown; clientId?: unknown }): AgentSendRequest {
+  if (args.clientId !== undefined && (typeof args.clientId !== 'string' || !AGENT_CLIENT_ID_PATTERN.test(args.clientId))) {
+    throw badParams('clientId', 'clientId must be 1–64 of A–Z, a–z, 0–9, _ and -, not starting with -')
+  }
+  return {
+    clientId: args.clientId,
+    title: text(args.title, 'title', MAX_TITLE_LENGTH),
+    body: text(args.body, 'body', MAX_BODY_LENGTH),
+  }
+}
+
+/**
+ * The `clientId` stored for an agent's handoff: `a-` and 32 base32 characters, derived from the key and the agent's
+ * own id so that neither a device nor another key can name the same handoff, or random when the agent gave none.
+ */
+export function agentClientId(keyId: string, clientId: string | undefined): string {
+  const bytes = clientId === undefined ? randomBytes(20) : createHash('sha256').update(`${keyId}:${clientId}`, 'utf8').digest()
+  return `a-${base32(bytes).slice(0, 32)}`
+}
+
+/** Stores a handoff from an agent to its own member, or recognises a resend through the same key. */
+export function sendAgentHandoff(
+  db: Database,
+  agent: { keyId: string; memberId: string },
+  request: AgentSendRequest,
+  ratePerHour: number,
+  now: Clock,
+): AgentSendResult {
+  const hash = createHash('sha256')
+    .update(JSON.stringify([agent.keyId, 'none', request.title, request.body]), 'utf8')
+    .digest()
+  const clientId = agentClientId(agent.keyId, request.clientId)
+  return writeTransaction(db, () => {
+    const earlier = db
+      .prepare(
+        `SELECT id, status, created_at, expires_at, request_hash, seq, sender_agent_id FROM handoffs
+         WHERE sender_member_id = ? AND client_id = ?`,
+      )
+      .get(agent.memberId, clientId) as
+      | { id: string; status: HandoffStatus; created_at: number; expires_at: number; request_hash: Uint8Array; seq: number; sender_agent_id: string | null }
+      | undefined
+    if (earlier !== undefined) {
+      if (earlier.sender_agent_id !== agent.keyId || !Buffer.from(earlier.request_hash).equals(hash)) {
+        throw new ProtocolError('HANDOFF_ID_REUSED', 'this clientId was used for a different handoff')
+      }
+      return {
+        handoff: { id: earlier.id, status: earlier.status, sentAt: earlier.created_at, expiresAt: earlier.expires_at, seq: earlier.seq },
+        recipientMemberId: agent.memberId,
+        duplicate: true,
+      }
+    }
+    if (db.prepare('SELECT 1 AS ok FROM members WHERE id = ? AND removed_at IS NULL').get(agent.memberId) === undefined) {
+      throw new ProtocolError('RECIPIENT_UNKNOWN', 'this key\'s member is no longer on the team')
+    }
+    const at = now()
+    rateCheck(db, agent.memberId, ratePerHour, at)
+    const id = newHandoffId()
+    const expiresAt = at + HANDOFF_LIFETIME_MS
+    const seq = nextSeq(db)
+    db.prepare(
+      `INSERT INTO handoffs (id, client_id, sender_member_id, sender_agent_id, recipient_member_id, enc, title, body,
+         request_hash, status, created_at, expires_at, seq, changed_at)
+       VALUES (?, ?, ?, ?, ?, 'none', ?, ?, ?, 'pending', ?, ?, ?, ?)`,
+    ).run(id, clientId, agent.memberId, agent.keyId, agent.memberId, request.title, request.body, hash, at, expiresAt, seq, at)
+    return { handoff: { id, status: 'pending', sentAt: at, expiresAt, seq }, recipientMemberId: agent.memberId, duplicate: false }
+  })
+}
+
+/** What an agent learns of a handoff it sent (agent-access, "What an agent sees"). Never its title or body. */
+export interface AgentHandoffView {
+  id: string
+  status: HandoffStatus
+  sentAt: number
+  expiresAt: number
+  changedAt: number
+  deliveredAt?: number
+  reports?: number
+  report?: string
+  reason?: string
+}
+
+interface AgentViewRow {
+  id: string
+  status: HandoffStatus
+  created_at: number
+  expires_at: number
+  changed_at: number
+  delivered_at: number | null
+  report_count: number
+  report_text: string | null
+}
+
+/** One handoff sent through this key, or undefined: also for another key's or a device's (no probing). */
+export function agentHandoff(db: Database, keyId: string, handoffId: string): AgentHandoffView | undefined {
+  const row = db
+    .prepare(
+      `SELECT id, status, created_at, expires_at, changed_at, delivered_at, report_count, report_text FROM handoffs
+       WHERE id = ? AND sender_agent_id = ?`,
+    )
+    .get(handoffId, keyId) as AgentViewRow | undefined
+  if (row === undefined) return undefined
+  const view: AgentHandoffView = {
+    id: row.id,
+    status: row.status,
+    sentAt: row.created_at,
+    expiresAt: row.expires_at,
+    changedAt: row.changed_at,
+  }
+  if (row.delivered_at !== null) view.deliveredAt = row.delivered_at
+  if (row.status === 'done') {
+    view.reports = row.report_count
+    if (row.report_text !== null) view.report = row.report_text
+  }
+  if (row.status === 'declined' && row.report_text !== null) view.reason = row.report_text
+  return view
+}
+
+/** The latest handoffs sent through this key, newest first. */
+export function agentHandoffs(db: Database, keyId: string, limit = AGENT_LIST_LIMIT): Array<{ id: string; status: HandoffStatus; sentAt: number; changedAt: number }> {
+  return (
+    db
+      .prepare(
+        `SELECT id, status, created_at, changed_at FROM handoffs WHERE sender_agent_id = ?
+         ORDER BY created_at DESC, seq DESC LIMIT ?`,
+      )
+      .all(keyId, limit) as Array<{ id: string; status: HandoffStatus; created_at: number; changed_at: number }>
+  ).map((r) => ({ id: r.id, status: r.status, sentAt: r.created_at, changedAt: r.changed_at }))
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // Offering and acknowledging
 
 const OFFER_COLUMNS = `h.id, h.client_id, h.recipient_member_id, h.enc, h.title, h.body, h.created_at, h.expires_at,
-  m.id AS from_id, m.handle AS from_handle, m.display_name AS from_display_name`
+  m.id AS from_id, m.handle AS from_handle, m.display_name AS from_display_name, a.id AS agent_id, a.name AS agent_name`
 
 interface OfferRow {
   id: string
@@ -223,10 +383,12 @@ interface OfferRow {
   from_id: string
   from_handle: string
   from_display_name: string
+  agent_id: string | null
+  agent_name: string | null
 }
 
 function toOffer(r: OfferRow): Offer {
-  return {
+  const offer: Offer = {
     id: r.id,
     clientId: r.client_id,
     recipientMemberId: r.recipient_member_id,
@@ -235,6 +397,8 @@ function toOffer(r: OfferRow): Offer {
     sentAt: r.created_at,
     expiresAt: r.expires_at,
   }
+  if (r.agent_id !== null) offer.agent = { id: r.agent_id, name: r.agent_name! }
+  return offer
 }
 
 /** The handoff if it can be offered now: pending and not past its expiry. */
@@ -242,6 +406,7 @@ export function offerable(db: Database, handoffId: string, now: Clock): Offer | 
   const row = db
     .prepare(
       `SELECT ${OFFER_COLUMNS} FROM handoffs h JOIN members m ON m.id = h.sender_member_id
+         LEFT JOIN agent_keys a ON a.id = h.sender_agent_id
        WHERE h.id = ? AND h.status = 'pending' AND h.expires_at > ?`,
     )
     .get(handoffId, now()) as OfferRow | undefined
@@ -515,7 +680,10 @@ function toRecord(r: RecordRow): StatusRecord {
   return record
 }
 
-/** The member's sent handoffs with `seq > after`, in `seq` order, at most `limit`. One statement. */
+/**
+ * The handoffs the member's devices sent with `seq > after`, in `seq` order, at most `limit`. One statement. An agent's
+ * handoffs are not in the sender's records (agent-access); they still take sequence numbers.
+ */
 export function recordsAfter(db: Database, senderMemberId: string, after: number, limit: number): StatusRecord[] {
   const rows = db
     .prepare(
@@ -523,7 +691,7 @@ export function recordsAfter(db: Database, senderMemberId: string, after: number
          h.delivered_at, h.report_count, h.report_text,
          m.id AS to_id, m.handle AS to_handle, m.display_name AS to_display_name, m.removed_at AS to_removed_at
        FROM handoffs h JOIN members m ON m.id = h.recipient_member_id
-       WHERE h.sender_member_id = ? AND h.seq > ? ORDER BY h.seq LIMIT ?`,
+       WHERE h.sender_member_id = ? AND h.seq > ? AND h.sender_device_id IS NOT NULL ORDER BY h.seq LIMIT ?`,
     )
     .all(senderMemberId, after, limit) as unknown as RecordRow[]
   return rows.map(toRecord)

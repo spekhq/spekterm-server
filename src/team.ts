@@ -67,8 +67,8 @@ export function validateHandle(value: unknown): string {
 // ---------------------------------------------------------------------------------------------------------
 // Secrets and ids
 
-/** `m_`, `d_` or `i_` and 32 lower-case hex digits: never starts with `-` (design D11). */
-export function newId(kind: 'm' | 'd' | 'i' | 'h' | 'g' | 't'): string {
+/** A kind letter, `_` and 32 lower-case hex digits: never starts with `-` (design D11). */
+export function newId(kind: 'm' | 'd' | 'i' | 'h' | 'g' | 't' | 'a'): string {
   return `${kind}_${randomBytes(16).toString('hex')}`
 }
 

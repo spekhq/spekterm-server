@@ -318,3 +318,77 @@ test('a revocation on a secondary while the primary is down names the primary an
   const named = await adminRun(['team', 'name', 'Crew'], secondaryEnv(dir), () => now)
   assert.match(named.stdout, /note:/)
 })
+
+// ---------------------------------------------------------------------------------------------------------
+// Agent keys (`admin-cli` spec, "Agent keys")
+
+test('agent create --chatgpt prints a client id and secret, the addresses and ChatGPT\'s redirect URI', async (t) => {
+  const { env, db } = setup(t)
+  seedMember(db(), 'sam')
+  const result = await runAdmin(['agent', 'create', 'sam', '--name', 'ChatGPT', '--chatgpt'], env)
+  assert.equal(result.status, 0, result.stderr)
+  const id = /client id:\s+(a_[0-9a-f]{32})/.exec(result.stdout)?.[1]
+  assert.ok(id, result.stdout)
+  assert.match(result.stdout, /client secret:\s+[A-Za-z0-9_-]{43}\n/)
+  assert.match(result.stdout, /MCP address:\s+https:\/\/team\.example\.com\/mcp\n/)
+  assert.match(result.stdout, /authorization endpoint:\s+https:\/\/team\.example\.com\/oauth\/authorize\n/)
+  assert.match(result.stdout, /token endpoint:\s+https:\/\/team\.example\.com\/oauth\/token\n/)
+  assert.match(result.stdout, /redirect URI:\s+https:\/\/chatgpt\.com\/connector_platform_oauth_redirect\n/)
+  assert.doesNotMatch(result.stdout, /bearer key:/)
+})
+
+test('agent create without --oauth makes a bearer key and prints no OAuth endpoints', async (t) => {
+  const { env, db } = setup(t)
+  seedMember(db(), 'sam')
+  const result = await runAdmin(['agent', 'create', 'sam', '--name', 'Codex'], env)
+  assert.equal(result.status, 0, result.stderr)
+  const match = /bearer key:\s+(a_[0-9a-f]{32})\.([A-Za-z0-9_-]{43})\n/.exec(result.stdout)
+  assert.ok(match, result.stdout)
+  assert.match(result.stdout, new RegExp(`id:\\s+${match[1]}\\n`))
+  assert.match(result.stdout, new RegExp(`secret:\\s+${match[2]}\\n`))
+  assert.match(result.stdout, /MCP address:\s+https:\/\/team\.example\.com\/mcp\n/)
+  assert.doesNotMatch(result.stdout, /oauth|redirect URI/i)
+})
+
+test('agent create refuses a redirect URI on a bearer key, a disallowed one, an invalid name and an unknown member', async (t) => {
+  const { env, db } = setup(t)
+  seedMember(db(), 'sam')
+  const bearerRedirect = await runAdmin(['agent', 'create', 'sam', '--name', 'X', '--redirect-uri', 'https://example.com/cb'], env)
+  assert.notEqual(bearerRedirect.status, 0)
+  assert.match(bearerRedirect.stderr, /--redirect-uri needs --oauth or --chatgpt/)
+  const plainHttp = await runAdmin(['agent', 'create', 'sam', '--name', 'X', '--oauth', '--redirect-uri', 'http://example.com/cb'], env)
+  assert.notEqual(plainHttp.status, 0)
+  assert.match(plainHttp.stderr, /must be https, or http on 127\.0\.0\.1/)
+  const empty = await runAdmin(['agent', 'create', 'sam', '--name', ''], env)
+  assert.notEqual(empty.status, 0)
+  assert.match(empty.stderr, /--name/)
+  const nobody = await runAdmin(['agent', 'create', 'nobody', '--name', 'Codex'], env)
+  assert.notEqual(nobody.status, 0)
+  assert.match(nobody.stderr, /no member "nobody"/)
+  const noAddress = await runAdmin(['agent', 'create', 'sam', '--name', 'Codex'], { DATA_DIR: env.DATA_DIR })
+  assert.notEqual(noAddress.status, 0)
+  assert.match(noAddress.stderr, /PUBLIC_URL/)
+  assert.equal((await runAdmin(['agent', 'list'], env)).stdout.trim(), 'no agent keys')
+})
+
+test('agent list shows keys without their secrets; agent revoke takes an id copied from it', async (t) => {
+  const { env, db } = setup(t)
+  seedMember(db(), 'sam')
+  const created = await runAdmin(
+    ['agent', 'create', 'sam', '--name', 'Codex CLI', '--oauth', '--redirect-uri', 'http://127.0.0.1/callback', '--redirect-uri', 'https://example.com/cb'],
+    env,
+  )
+  assert.equal(created.status, 0, created.stderr)
+  const secret = /client secret:\s+(\S+)/.exec(created.stdout)![1]!
+  const listed = (await runAdmin(['agent', 'list'], env)).stdout
+  const id = /(a_[0-9a-f]{32})/.exec(listed)![1]!
+  assert.match(listed, new RegExp(`${id}  sam  "Codex CLI"  oauth  created \\S+  last used never`))
+  assert.match(listed, /redirect URI http:\/\/127\.0\.0\.1\/callback/)
+  assert.match(listed, /redirect URI https:\/\/example\.com\/cb/)
+  assert.equal(listed.includes(secret), false)
+  assert.equal((await runAdmin(['agent', 'revoke', id], env)).status, 0)
+  assert.equal((await runAdmin(['agent', 'list'], env)).stdout.trim(), 'no agent keys')
+  const again = await runAdmin(['agent', 'revoke', id], env)
+  assert.notEqual(again.status, 0)
+  assert.match(again.stderr, /no agent key/)
+})

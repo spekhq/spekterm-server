@@ -184,7 +184,7 @@ test('join returns the identity and credential and authenticates the connection'
   const answer = await client.request('join', { ...P, code: invite.code, handle: 'sam', displayName: 'Sam', deviceName: 'home desktop' })
   const r = answer.r
   assert.equal(r.protocol, 1)
-  assert.deepEqual(r.server, { name: 'spekterm-server', version: '0.5.0' })
+  assert.deepEqual(r.server, { name: 'spekterm-server', version: '0.6.0' })
   assert.deepEqual(r.operations, ['device.leave', 'device.rename', 'handoff.received', 'handoff.send', 'handoff.sync', 'handoff.update', 'team.members'])
   assert.deepEqual(r.team, { id: r.team.id, name: 'Team' })
   assert.match(r.team.id, /^team_[0-9a-f]{32}$/)

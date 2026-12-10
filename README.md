@@ -12,7 +12,12 @@ A team that cannot afford its server being down can also run more than one (opti
 configures it): a primary and up to eight secondaries that all serve at once and share only who is on the team, so
 spekterm keeps working through whichever answers without anyone joining again.
 
+Also off until its operator turns it on, agents outside spekterm (ChatGPT, Codex, Grok, Claude Code) can connect
+to it over MCP with a key the admin issued, and hand work to their own user's spekterm inbox, where it waits for the
+user to accept it. An agent can send only to its own user and read back only how its own handoffs went.
+
 - What it is and why: [`docs/PRD.md`](docs/PRD.md)
+- How agents connect to it: [`docs/agents.md`](docs/agents.md)
 - Running it: [`docs/self-hosting.md`](docs/self-hosting.md)
 - The wire protocol spekterm speaks to it: [`docs/protocol.md`](docs/protocol.md)
 

@@ -29,6 +29,7 @@ docker run -d --name spekterm-server --restart unless-stopped \
 | `RELAY` | `on` to relay members' phones to their own desktops (section 7). Default `off`. |
 | `RELAY_MAX_TUNNELS` | The most relay tunnels at once. Default `32` (1–1000). |
 | `RELAY_KIB_PER_SECOND` | The most KiB per second each direction of a tunnel carries. Default `512` (0–1048576; `0` means no cap). |
+| `AGENTS` | `on` to let agents outside spekterm (ChatGPT, Codex, Grok, …) hand work to their own member's spekterm over MCP (section 9). Default `off`. Needs `PUBLIC_URL`. |
 | `PEER_ROLE` | `primary` or `secondary`, for a team that runs more than one server (section 8). Unset: a single server. |
 | `PEER_URL`, `PEER_FP`, `PEER_SECRET` | On a secondary: the primary's address, its certificate's fingerprint (optional; when it is self-signed or from a private authority) and the secret the primary holds for this secondary. |
 | `PEER_1_URL`, `PEER_1_FP`, `PEER_1_SECRET`, … `PEER_8_…` | On a primary: each secondary's address, fingerprint (optional) and secret, numbered from 1 without gaps. |
@@ -76,7 +77,8 @@ team.example.com {
 ```
 
 The proxy must forward `/connect` (and `/relay`, if you turn relaying on, and `/peer` on a primary with secondaries,
-section 8) as a WebSocket upgrade and keep idle
+section 8) as a WebSocket upgrade and, with agents on (section 9), `/mcp`, `/oauth/` and `/.well-known/oauth-*` as
+plain HTTPS, and keep idle
 connections open for at least a minute (the server pings every 30 seconds). Caddy's `reverse_proxy` above
 forwards every path, both included. Invites carry no certificate fingerprint; spekterm checks the certificate
 against the system's trust store.
@@ -153,6 +155,9 @@ are fixed. Restoring an older backup can make a device miss status changes made 
 The whole state is the SQLite database in the volume. To back up, stop the container and copy the volume's
 contents. A newer server upgrades the database at startup; an older server refuses to start on a database a
 newer one has written, and leaves it unchanged, so you can go back by restoring the backup.
+
+**Upgrading to 0.6.0** changes the database (agent keys, and handoffs that an agent sent) whether or not you turn
+agents on. Going back to 0.5.x afterwards needs the backup you took **before** the upgrade: take one.
 
 The server tells spekterm which protocol versions it speaks; spekterm says so plainly when the two do not
 match.
@@ -264,3 +269,40 @@ after the backup from its secondaries, and until every secondary has given back 
 devices to try again later instead of refusing them. If someone joined the restored primary with the handle of a
 member it lost, the servers stop sharing and log the handle; remove one of the two members on either server and they
 continue.
+
+## 9. Agents outside spekterm
+
+With `AGENTS=on`, an agent that does not run inside spekterm — ChatGPT, Codex, Grok, Claude Code — can hand work to
+its user's own spekterm over MCP, and later read how it went. It can send only to the member its key was issued
+for, and nothing runs until that member accepts the handoff in their inbox. `docs/agents.md` is the whole contract;
+this section is what an operator does.
+
+1. **Reachable over HTTPS.** Set `AGENTS=on` (it needs `PUBLIC_URL`) and restart. The MCP address is `PUBLIC_URL`
+   with `wss` replaced by `https`, followed by `/mcp` (`https://team.example.com/mcp`); the server logs it at
+   startup. A reverse proxy must forward `/mcp`, `/oauth/` and `/.well-known/oauth-*` as well as the WebSocket paths
+   (section 2a; Caddy's `reverse_proxy` forwards everything). Agents hosted on the internet (ChatGPT, Grok) need
+   the server reachable from the internet with a certificate from a public authority; a server with a self-signed
+   certificate (section 2b) serves only agents that can be told to trust it.
+2. **Create a key** for one member and one agent. The secret is printed once; give it to the member for their
+   agent and keep no copy.
+
+   | Command | For |
+   |---|---|
+   | `agent create sam --name Codex` | An agent that can send a header (Codex, Grok's API, Claude Code): a **bearer key**, printed as `<id>.<secret>`. |
+   | `agent create sam --name ChatGPT --chatgpt` | ChatGPT: an **OAuth client**, with ChatGPT's redirect URI registered. Printed: client id, client secret and the OAuth endpoints. |
+   | `agent create sam --name "Codex login" --oauth --redirect-uri http://127.0.0.1/callback` | Another OAuth client; repeat `--redirect-uri` for more. `https`, or `http` on a loopback address (any port matches). |
+   | `agent list` | Keys, their member, kind, redirect URIs, and when each was last used. Never secrets. |
+   | `agent revoke <agent-key-id>` | Ends a key and every token issued from it, on the agent's next request. |
+
+3. **Tell the member** how to connect their agent (`docs/agents.md` §7).
+
+**Before issuing keys**, make sure the member's spekterm shows an agent's handoff as "from your agent …": an older
+spekterm shows it as from the member themselves, which makes a stolen key's persuasive text more convincing. A key
+can put items into its member's inbox, at their hourly rate (shared with their own handoffs), and read the reports
+of the handoffs it sent — nothing else. Revoke a key that leaked; removing the member ends their keys too.
+
+**What you see.** Agent keys and the handoffs sent through them are in the database like any other, and the log
+names each key's id with every tool call and refused credential, never a secret, token or handoff text. A key
+belongs to this server: in a team of more than one server (section 8), create keys on each server the agent should
+use; they are not shared.
+

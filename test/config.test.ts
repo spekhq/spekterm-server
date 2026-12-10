@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { ConfigError, loadConfig } from '../src/config.ts'
+import { ConfigError, agentAddresses, loadConfig } from '../src/config.ts'
 
 test('defaults', () => {
   assert.deepEqual(loadConfig({}), {
@@ -13,6 +13,7 @@ test('defaults', () => {
     relayMaxTunnels: 32,
     relayKibPerSecond: 512,
     peer: null,
+    agents: false,
   })
 })
 
@@ -27,6 +28,7 @@ test('all variables', () => {
     RELAY: 'on',
     RELAY_MAX_TUNNELS: '8',
     RELAY_KIB_PER_SECOND: '0',
+    AGENTS: 'on',
   })
   assert.deepEqual(config, {
     port: 9000,
@@ -38,6 +40,7 @@ test('all variables', () => {
     relayMaxTunnels: 8,
     relayKibPerSecond: 0,
     peer: null,
+    agents: true,
   })
 })
 
@@ -137,4 +140,29 @@ test('peers: refusals name their variable', () => {
   refuses({ ...secondary, PEER_SECRET: S1, PEER_FP: 'AB' }, 'PEER_FP')
   refuses({ ...secondary, PEER_SECRET: S1, PEER_ROLE: 'backup' }, 'PEER_ROLE')
   refuses({ ...secondary, PEER_SECRET: S1, PEER_URL: 'https://a.example' }, 'PEER_URL')
+})
+
+test('agents: off by default, on with a public address', () => {
+  assert.equal(loadConfig({ AGENTS: 'off' }).agents, false)
+  assert.equal(loadConfig({ AGENTS: 'on', PUBLIC_URL: 'wss://team.example.com' }).agents, true)
+})
+
+test('agents without a public address name PUBLIC_URL', () => {
+  refuses({ AGENTS: 'on' }, 'PUBLIC_URL')
+})
+
+test('an invalid agents setting names AGENTS', () => {
+  refuses({ AGENTS: 'yes', PUBLIC_URL: 'wss://team.example.com' }, 'AGENTS')
+  refuses({ AGENTS: 'ON', PUBLIC_URL: 'wss://team.example.com' }, 'AGENTS')
+})
+
+test('agent addresses are derived from the public address', () => {
+  assert.deepEqual(agentAddresses(loadConfig({ PUBLIC_URL: 'wss://team.example.com' }).publicUrl!), {
+    issuer: 'https://team.example.com',
+    mcp: 'https://team.example.com/mcp',
+  })
+  assert.deepEqual(agentAddresses(loadConfig({ PUBLIC_URL: 'wss://team.example.com:8443/' }).publicUrl!), {
+    issuer: 'https://team.example.com:8443',
+    mcp: 'https://team.example.com:8443/mcp',
+  })
 })

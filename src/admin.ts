@@ -5,7 +5,8 @@
 import { randomBytes } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
-import { ConfigError, loadConfig } from './config.ts'
+import { ConfigError, agentAddresses, loadConfig } from './config.ts'
+import { CHATGPT_REDIRECT_URI, RedirectUriError, createAgentKey, listAgentKeys, revokeAgentKey } from './agents.ts'
 import { grantsByDevice } from './relay.ts'
 import { type Database, SchemaTooNewError, openDataDir } from './db.ts'
 import { ProtocolError } from './errors.ts'
@@ -35,10 +36,14 @@ const USAGE = `usage: spekterm-server-admin <command>
   member rename <handle> <display name>  change a member's display name
   member remove <handle>                 remove a member and revoke all of their devices
   device revoke <device-id>              revoke one device
+  agent create <handle> --name <name> [--oauth --redirect-uri <uri>... | --chatgpt [--redirect-uri <uri>]...]
+                                         create a key for one of <handle>'s agents: a bearer key, or an OAuth client
+  agent list                             list agent keys
+  agent revoke <agent-key-id>            revoke an agent key and every token issued from it
   peer status                            show this server's role and its links to the team's other servers
   peer secret                            print a new random secret for one secondary's link
 
-Configuration comes from the environment: DATA_DIR, PUBLIC_URL, TLS_CERT, TLS_KEY, PEER_*.`
+Configuration comes from the environment: DATA_DIR, PUBLIC_URL, TLS_CERT, TLS_KEY, AGENTS, PEER_*.`
 
 class UsageError extends Error {}
 
@@ -213,6 +218,73 @@ export function run(argv: string[], env: Record<string, string | undefined>, io:
         for (const line of note) io.out(line)
         return 0
       }
+      case 'agent create': {
+        const { values, positionals } = parseArgs({
+          args: rest,
+          options: {
+            name: { type: 'string' },
+            oauth: { type: 'boolean' },
+            chatgpt: { type: 'boolean' },
+            'redirect-uri': { type: 'string', multiple: true },
+          },
+          allowPositionals: true,
+        })
+        const [handle] = positional(positionals, 1, 'a handle')
+        if (values.name === undefined) throw new UsageError('--name is required: the agent\'s name, such as ChatGPT or Codex')
+        const oauth = values.oauth === true || values.chatgpt === true
+        const redirectUris = [...(values.chatgpt === true ? [CHATGPT_REDIRECT_URI] : []), ...(values['redirect-uri'] ?? [])]
+        if (!oauth && redirectUris.length > 0) {
+          throw new UsageError('--redirect-uri needs --oauth or --chatgpt: a bearer key has no redirect URIs')
+        }
+        if (oauth && redirectUris.length === 0) throw new UsageError('--oauth needs at least one --redirect-uri')
+        const config = loadConfig(env)
+        if (config.publicUrl === null) {
+          throw new ConfigError('PUBLIC_URL', 'must be set to the wss:// address clients use, so the agent can be told where to connect')
+        }
+        const addresses = agentAddresses(config.publicUrl)
+        let key
+        try {
+          key = withDatabase(env, (db) =>
+            createAgentKey(db, { handle: handle!, name: values.name, kind: oauth ? 'oauth' : 'bearer', redirectUris }, now),
+          )
+        } catch (error) {
+          if (error instanceof ProtocolError && error.detail?.field === 'name') throw new UsageError(`--${error.message}`)
+          throw error
+        }
+        io.out(`agent key ${key.id} for ${key.member.handle}'s agent "${key.name}" (${oauth ? 'OAuth client' : 'bearer key'})`)
+        if (oauth) {
+          io.out(`client id:              ${key.id}`)
+          io.out(`client secret:          ${key.secret}`)
+          io.out(`MCP address:            ${addresses.mcp}`)
+          io.out(`authorization endpoint: ${addresses.issuer}/oauth/authorize`)
+          io.out(`token endpoint:         ${addresses.issuer}/oauth/token`)
+          for (const uri of key.redirectUris) io.out(`redirect URI:           ${uri}`)
+        } else {
+          io.out(`id:          ${key.id}`)
+          io.out(`secret:      ${key.secret}`)
+          io.out(`bearer key:  ${key.id}.${key.secret}`)
+          io.out(`MCP address: ${addresses.mcp}`)
+        }
+        io.out('The secret is shown only now. Give it to the agent and keep no other copy.')
+        if (!config.agents) io.out('note: AGENTS is not on; the server does not serve agents until it is set to on.')
+        return 0
+      }
+      case 'agent list': {
+        positional(rest, 0, 'no arguments')
+        const keys = withDatabase(env, listAgentKeys)
+        if (keys.length === 0) io.out('no agent keys')
+        for (const k of keys) {
+          io.out(`${k.id}  ${k.memberHandle}  "${k.name}"  ${k.kind}  created ${iso(k.createdAt)}  last used ${iso(k.lastUsedAt)}`)
+          for (const uri of k.redirectUris) io.out(`    redirect URI ${uri}`)
+        }
+        return 0
+      }
+      case 'agent revoke': {
+        const [id] = positional(rest, 1, 'an agent key id')
+        withDatabase(env, (db) => revokeAgentKey(db, id!, now))
+        io.out(`agent key ${id} revoked`)
+        return 0
+      }
       case 'peer secret': {
         positional(rest, 0, 'no arguments')
         io.out(randomBytes(32).toString('base64url'))
@@ -262,6 +334,7 @@ export function run(argv: string[], env: Record<string, string | undefined>, io:
       error instanceof ProtocolError ||
       error instanceof ConfigError ||
       error instanceof SchemaTooNewError ||
+      error instanceof RedirectUriError ||
       error instanceof RangeError ||
       (error instanceof TypeError && (error as { code?: string }).code?.startsWith('ERR_PARSE_ARGS') === true)
     ) {

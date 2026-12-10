@@ -107,7 +107,7 @@ test('a version-1 database is upgraded in place, keeping its members', (t) => {
   raw.close()
   const db = openDatabaseFile(path)
   assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION)
-  assert.equal(SCHEMA_VERSION, 5)
+  assert.equal(SCHEMA_VERSION, 6)
   assert.equal((db.prepare('SELECT handle FROM members').get() as { handle: string }).handle, 'sam')
   assert.equal((db.prepare('SELECT count(*) AS n FROM handoffs').get() as { n: number }).n, 0)
   db.close()
@@ -149,7 +149,7 @@ test('a version-2 database with handoffs is upgraded in place, numbered in sendi
   db.close()
 })
 
-test('schema 3 keeps every reference and index of the handoffs table', (t) => {
+test('schemas 3 and 6 keep every reference and index of the handoffs table', (t) => {
   const db = openDataDir(tempDir(t))
   const fks = (db.prepare('PRAGMA foreign_key_list(handoffs)').all() as Array<{ from: string; table: string; to: string }>)
     .map((f) => `${f.from}->${f.table}.${f.to}`)
@@ -157,6 +157,7 @@ test('schema 3 keeps every reference and index of the handoffs table', (t) => {
   assert.deepEqual(fks, [
     'delivered_device_id->devices.id',
     'recipient_member_id->members.id',
+    'sender_agent_id->agent_keys.id',
     'sender_device_id->devices.id',
     'sender_member_id->members.id',
   ])
@@ -171,6 +172,7 @@ test('schema 3 keeps every reference and index of the handoffs table', (t) => {
   assert.deepEqual(indexes, [
     '(changed_at)',
     '(recipient_member_id, status, created_at)',
+    '(sender_agent_id, created_at)',
     '(sender_member_id, created_at)',
     '(sender_member_id, seq)',
     'partial (report_at)',
@@ -258,7 +260,7 @@ test('a version-4 database is upgraded in place to schema 5 with a team id from 
   const path = join(tempDir(t), DATABASE_FILE)
   v4Database(path)
   const db = openDatabaseFile(path)
-  assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 5)
+  assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION)
   const team = { ...(db.prepare('SELECT name, team_id, name_at, linked, servers FROM team').get() as object) }
   assert.deepEqual(team, { name: 'Billing crew', team_id: 'team_0123456789abcdef0123456789abcdef', name_at: 0, linked: 0, servers: null })
   assert.equal((db.prepare('SELECT count(*) AS n FROM handoffs').get() as { n: number }).n, 1)
@@ -311,5 +313,80 @@ test('schema 5: peer_links columns', (t) => {
     'last_error TEXT',
     'last_error_at INTEGER',
   ])
+  db.close()
+})
+
+/** A version-5 database with members, devices, handoffs in every status, a relay grant and a peer link. */
+function v5Database(path: string): void {
+  const raw = new DatabaseSync(path, { enableForeignKeyConstraints: true })
+  for (const migration of MIGRATIONS.slice(0, 5)) raw.exec(migration)
+  const statuses = ['pending', 'delivered', 'taken', 'declined', 'done', 'expired']
+  const handoffs = statuses
+    .map((status, i) => {
+      const delivered = status === 'pending' || status === 'expired' ? 'NULL, NULL' : `${150 + i}, 'd_s'`
+      const report = status === 'done' ? `'none', 'Report', ${200 + i}, x'0a', 1` : status === 'declined' ? `'none', 'Reason', ${200 + i}, x'0b', 0` : 'NULL, NULL, NULL, NULL, 0'
+      const text = status === 'pending' ? `'T${i}', 'B${i}'` : 'NULL, NULL'
+      return `('h_${i}', 'c${i}', 'm_a', 'd_a', 'm_s', 'none', ${text}, x'0${i}', '${status}', ${100 + i}, 9000, ${delivered}, NULL, ${i + 1}, ${100 + i}, ${report})`
+    })
+    .join(',\n      ')
+  raw.exec(`PRAGMA user_version = 5;
+    INSERT INTO members (id, handle, display_name, created_at) VALUES ('m_a', 'alex', 'Alex', 1), ('m_s', 'sam', 'Sam', 1);
+    INSERT INTO devices (id, member_id, name, secret_hash, created_at) VALUES ('d_a', 'm_a', 'desk', x'00', 1), ('d_s', 'm_s', 'desk', x'00', 1);
+    INSERT INTO handoffs (id, client_id, sender_member_id, sender_device_id, recipient_member_id, enc, title, body,
+        request_hash, status, created_at, expires_at, delivered_at, delivered_device_id, ended_at, seq, changed_at,
+        report_enc, report_text, report_at, report_hash, report_count) VALUES
+      ${handoffs};
+    UPDATE counters SET value = 6 WHERE name = 'handoff_seq';
+    INSERT INTO relay_grants (id, device_id, name, secret_hash, created_at) VALUES ('g_1', 'd_s', 'phone', x'00', 1);
+    INSERT INTO peer_links (address, linked, last_exchange_at) VALUES ('wss://two.example.com', 1, 5);`)
+  raw.close()
+}
+
+test('a version-5 database is upgraded in place to schema 6, keeping every handoff, grant and peer link', (t) => {
+  const path = join(tempDir(t), DATABASE_FILE)
+  v5Database(path)
+  const before = new DatabaseSync(path)
+  const rows = (db: DatabaseSync) =>
+    db.prepare('SELECT * FROM handoffs ORDER BY seq').all().map((r) => {
+      const { sender_agent_id: _agent, ...rest } = r as Record<string, unknown>
+      return { ...rest }
+    })
+  const expected = rows(before)
+  before.close()
+  const db = openDatabaseFile(path)
+  assert.equal((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 6)
+  assert.deepEqual(rows(db), expected)
+  assert.equal(expected.length, 6)
+  assert.deepEqual(
+    db.prepare('SELECT DISTINCT sender_agent_id FROM handoffs').all().map((r) => ({ ...r })),
+    [{ sender_agent_id: null }],
+  )
+  assert.equal((db.prepare('SELECT count(*) AS n FROM relay_grants').get() as { n: number }).n, 1)
+  assert.equal((db.prepare('SELECT count(*) AS n FROM peer_links').get() as { n: number }).n, 1)
+  assert.equal((db.prepare('SELECT count(*) AS n FROM agent_keys').get() as { n: number }).n, 0)
+  assert.equal(latestSeq(db), 6)
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+  db.close()
+})
+
+test('schema 6: a handoff has exactly one sender, a device or an agent key', (t) => {
+  const db = openDataDir(tempDir(t))
+  db.exec(`INSERT INTO members (id, handle, display_name, created_at) VALUES ('m_s', 'sam', 'Sam', 1);
+    INSERT INTO devices (id, member_id, name, secret_hash, created_at) VALUES ('d_s', 'm_s', 'desk', x'00', 1);
+    INSERT INTO agent_keys (id, member_id, name, kind, secret_hash, redirect_uris, created_at)
+      VALUES ('a_1', 'm_s', 'Codex', 'bearer', x'00', '[]', 1);`)
+  const insert = (id: string, device: string | null, agent: string | null) =>
+    db
+      .prepare(
+        `INSERT INTO handoffs (id, client_id, sender_member_id, sender_device_id, sender_agent_id, recipient_member_id,
+           enc, request_hash, status, created_at, expires_at, seq, changed_at)
+         VALUES (?, ?, 'm_s', ?, ?, 'm_s', 'none', x'00', 'pending', 1, 2, ?, 1)`,
+      )
+      .run(id, id, device, agent, Number(id.slice(2)))
+  assert.throws(() => insert('h_1', 'd_s', 'a_1'), /CHECK constraint/)
+  assert.throws(() => insert('h_2', null, null), /CHECK constraint/)
+  insert('h_3', 'd_s', null)
+  insert('h_4', null, 'a_1')
+  assert.throws(() => insert('h_5', null, 'a_unknown'), /FOREIGN KEY/)
   db.close()
 })

@@ -17,7 +17,7 @@ handoff (`Reporting a status`, `Who may report`), and the agent SHALL learn it t
 
 #### Scenario: Reported like any other
 - **WHEN** Sam's desktop acknowledged a handoff from Sam's agent and reports `done` with a report
-- **THEN** the answer is `{}` and the agent's `get_handoff` for it returns `status: "done"` with the report
+- **THEN** the answer is `{status: "done"}` and the agent's `get_handoff` for it returns `status: "done"` with the report
 
 ## MODIFIED Requirements
 

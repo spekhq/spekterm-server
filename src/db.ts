@@ -161,6 +161,93 @@ export const MIGRATIONS: readonly string[] = [
     last_error_at INTEGER
   );
   `,
+  // 6: agents outside spekterm (agent-access, design D11). Agent keys, OAuth codes and tokens; a handoff is sent by
+  // either a device or an agent key, never both. The handoffs table is rebuilt as in migration 3, keeping every
+  // column, reference, constraint and index.
+  `
+  CREATE TABLE agent_keys (
+    id TEXT PRIMARY KEY,
+    member_id TEXT NOT NULL REFERENCES members (id),
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('bearer', 'oauth')),
+    secret_hash BLOB,
+    redirect_uris TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER,
+    revoked_at INTEGER
+  );
+  CREATE INDEX agent_keys_member ON agent_keys (member_id);
+
+  CREATE TABLE oauth_codes (
+    code_hash BLOB PRIMARY KEY,
+    key_id TEXT NOT NULL REFERENCES agent_keys (id),
+    redirect_uri TEXT NOT NULL,
+    code_challenge TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    family_id TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER
+  );
+  CREATE INDEX oauth_codes_key ON oauth_codes (key_id);
+  CREATE INDEX oauth_codes_expires ON oauth_codes (expires_at);
+
+  CREATE TABLE oauth_tokens (
+    token_hash BLOB PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('access', 'refresh')),
+    key_id TEXT NOT NULL REFERENCES agent_keys (id),
+    family_id TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    revoked_at INTEGER,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX oauth_tokens_key ON oauth_tokens (key_id);
+  CREATE INDEX oauth_tokens_family ON oauth_tokens (family_id);
+  CREATE INDEX oauth_tokens_expires ON oauth_tokens (expires_at);
+
+  CREATE TABLE handoffs_new (
+    id TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    sender_member_id TEXT NOT NULL REFERENCES members (id),
+    sender_device_id TEXT REFERENCES devices (id),
+    sender_agent_id TEXT REFERENCES agent_keys (id),
+    recipient_member_id TEXT NOT NULL REFERENCES members (id),
+    enc TEXT NOT NULL,
+    title TEXT,
+    body TEXT,
+    request_hash BLOB NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'delivered', 'taken', 'declined', 'done', 'expired')),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    delivered_at INTEGER,
+    delivered_device_id TEXT REFERENCES devices (id),
+    ended_at INTEGER,
+    seq INTEGER NOT NULL UNIQUE,
+    changed_at INTEGER NOT NULL,
+    report_enc TEXT,
+    report_text TEXT,
+    report_at INTEGER,
+    report_hash BLOB,
+    report_count INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (sender_member_id, client_id),
+    CHECK ((sender_device_id IS NULL) != (sender_agent_id IS NULL))
+  );
+  INSERT INTO handoffs_new (id, client_id, sender_member_id, sender_device_id, recipient_member_id, enc, title, body,
+      request_hash, status, created_at, expires_at, delivered_at, delivered_device_id, ended_at, seq, changed_at,
+      report_enc, report_text, report_at, report_hash, report_count)
+    SELECT id, client_id, sender_member_id, sender_device_id, recipient_member_id, enc, title, body,
+      request_hash, status, created_at, expires_at, delivered_at, delivered_device_id, ended_at, seq, changed_at,
+      report_enc, report_text, report_at, report_hash, report_count
+    FROM handoffs;
+  DROP TABLE handoffs;
+  ALTER TABLE handoffs_new RENAME TO handoffs;
+  CREATE INDEX handoffs_recipient_pending ON handoffs (recipient_member_id, status, created_at);
+  CREATE INDEX handoffs_sender_created ON handoffs (sender_member_id, created_at);
+  CREATE INDEX handoffs_sender_seq ON handoffs (sender_member_id, seq);
+  CREATE INDEX handoffs_changed ON handoffs (changed_at);
+  CREATE INDEX handoffs_report_at ON handoffs (report_at) WHERE report_text IS NOT NULL;
+  CREATE INDEX handoffs_agent_created ON handoffs (sender_agent_id, created_at);
+  `,
 ]
 
 export const SCHEMA_VERSION = MIGRATIONS.length

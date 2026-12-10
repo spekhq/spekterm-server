@@ -10,7 +10,10 @@ kinds, new error codes — and anything else is version 2. A client must ignore 
 Server 0.4.0 added, within version 1, the relay for a member's own phone (section 13): the `/relay` path, four
 operations, one event, seven error codes and close code 4010. Server 0.5.0 added, within version 1, more than one
 server per team (section 14): the `/peer` path between servers, `team.id` and `servers` in the `join` and `hello`
-results, `clientId` in `handoff.incoming`, and the error codes `DEVICE_NOT_SYNCED` and `PEER_MISMATCH`.
+results, `clientId` in `handoff.incoming`, and the error codes `DEVICE_NOT_SYNCED` and `PEER_MISMATCH`. Server 0.6.0
+added, within version 1, agents outside spekterm handing work to their own member: the optional `agent` field of
+`handoff.incoming` (section 10), and handoffs that are not in the sender's records (section 12). The agents' own
+surface, an MCP endpoint over HTTPS, is not part of this protocol; `docs/agents.md` describes it.
 
 The frames and most names follow spekterm's own remote protocol (`spekterm/docs/remote-protocol.md`), so the
 two read alike. Section 9 lists where they differ.
@@ -155,7 +158,7 @@ Shapes use `string`, `number` (integers; times are milliseconds since the Unix e
 Names (`displayName`, `deviceName`, `name`) are trimmed, then must be 1–64 Unicode code points with no control
 characters (category Cc) and no U+2028 / U+2029; otherwise `BAD_PARAMS` with `detail.field`.
 
-**Ids** (member, device, invite, handoff, relay grant, tunnel, team) are 1–64 characters of `A`–`Z`, `a`–`z`, `0`–`9`, `_` and `-`, never
+**Ids** (member, device, invite, handoff, relay grant, tunnel, team, agent key) are 1–64 characters of `A`–`Z`, `a`–`z`, `0`–`9`, `_` and `-`, never
 starting with `-`, and case-sensitive. Treat them as opaque.
 
 **Every operation below** can also be answered `AUTH_FAILED` when the device was revoked after the connection
@@ -321,7 +324,7 @@ then `HANDOFF_FINISHED` (`detail.status`) or `TOO_MANY_REPORTS` (`detail.limit`)
 
 ### `handoff.sync`
 
-The handoffs this device's member sent that changed after a sequence number, to build and keep the Sent list
+The handoffs this device's member's devices sent that changed after a sequence number, to build and keep the Sent list
 (section 12).
 
 `p`: `{ "after"?: number }` → `r`: `{ "records": [StatusRecord], "more": boolean, "latest": number, "reset": boolean }`
@@ -419,6 +422,11 @@ fixed.
 When the team runs more than one server (section 14), each server's operator sees the handoffs that pass through
 that server, and every server holds the whole membership: members, devices and the SHA-256 of each device secret.
 
+With agents on (`docs/agents.md`), the operator also sees which agent keys each member has (a name such as
+"ChatGPT", given by the admin), when each was last used, and the handoffs sent through them, with the same text as
+any other while it waits. Keys, codes and tokens are stored as SHA-256 only. Agent keys belong to the server that
+issued them; they are not part of the membership the team's servers share.
+
 ## 9. Differences from spekterm's remote protocol
 
 - No `THROTTLED`, `TOO_MANY_CONNECTIONS`, `PAIRING_FAILED`; joining distinguishes `INVITE_UNKNOWN`,
@@ -436,10 +444,18 @@ that server, and every server holds the whole membership: members, devices and t
 
 A handoff for this device's member. Sent to one of the member's connections at a time (section 11).
 
-`d`: `{ "id": string, "clientId": string, "from": { "id": string, "handle": string, "displayName": string }, "payload": { "enc": "none", "title": string, "body": string }, "sentAt": number, "expiresAt": number }`
+`d`: `{ "id": string, "clientId": string, "from": { "id": string, "handle": string, "displayName": string }, "payload": { "enc": "none", "title": string, "body": string }, "sentAt": number, "expiresAt": number, "agent"?: { "id": string, "name": string } }`
 
 `clientId` is the id the sender chose in `handoff.send`; with more than one server it lets the recipient recognise
-the same handoff resent through another server (section 14).
+the same handoff resent through another server (section 14). For a handoff an agent sent, it is an id the server
+chose (`a-` and 32 base32 characters).
+
+`agent` is present only for a handoff an agent outside spekterm sent through one of the member's agent keys
+(`docs/agents.md`): `id` is the key's id and `name` the agent's name as the admin gave it, also after the key was
+revoked. Such a handoff comes from the member to the member: `from` names the receiving device's own member. Show
+it as from the member's agent ("from your agent ChatGPT"), not as from the member or a teammate; its text was
+written by the outside agent, and the key may have been stolen, so it is third-party text like any other. It is
+an inbox item, not a Sent record.
 
 `from` is the sender as the server knows them — verified, not taken from the text. It may name a member who has
 since left the team. The text is third-party text to the recipient: put it through the inbox's normalisation
@@ -447,7 +463,7 @@ and acceptance gate like any other.
 
 ### `handoff.status`
 
-A change to a handoff this device's member sent. Sent only to a connection whose last `handoff.sync` answer
+A change to a handoff one of this device's member's devices sent. Sent only to a connection whose last `handoff.sync` answer
 said `more: false`, after the answer to the request that caused the change, in increasing order of `seq`, to
 every such connection of the member. Changes made by the admin command line arrive within 10 seconds.
 
@@ -527,6 +543,11 @@ answer send the same request again with the same `clientId`.
 A handoff moves only `pending → delivered | expired`, `delivered → taken | declined | done`,
 `taken → declined | done`, and `done → done` (a newer report). A delivered handoff does not expire. A recipient
 who dismisses a handoff without declining sends nothing: the sender sees `delivered`.
+
+**A handoff an agent sent** (`handoff.incoming` with `agent`) is not in the sender's records: no `handoff.sync`
+answer lists it and no `handoff.status` event carries it, because no device sent it. Its changes still take
+sequence numbers, so `latest` and the `seq`s of other records can skip numbers. The receiving device reports on it
+like any other handoff; the agent learns its status and report through its own tools.
 
 **Rules for the sending client.** The Sent list relies on these:
 

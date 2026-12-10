@@ -15,6 +15,21 @@ export interface Config {
   relayKibPerSecond: number
   /** The team's other servers (`PEER_*`; server-failover), or null for a single server. */
   peer: PeerConfig | null
+  /** Whether agents outside spekterm may connect over MCP (`AGENTS`; agent-access). Requires `publicUrl`. */
+  agents: boolean
+}
+
+/** The addresses agents use (agent-access, design D5): derived from `PUBLIC_URL`, never from a request. */
+export interface AgentAddresses {
+  /** The OAuth issuer and the server's own origin: `PUBLIC_URL` with `wss` replaced by `https`. */
+  issuer: string
+  /** The MCP endpoint, which is also the OAuth resource: the issuer followed by `/mcp`. */
+  mcp: string
+}
+
+export function agentAddresses(publicUrl: string): AgentAddresses {
+  const issuer = `https://${publicUrl.slice('wss://'.length)}`
+  return { issuer, mcp: `${issuer}/mcp` }
 }
 
 /** A server this one links to: its address, its certificate pin (upper case) and the secret for the link. */
@@ -81,6 +96,13 @@ export function parseRelay(raw: string | undefined): boolean {
   if (raw === 'on') return true
   if (raw === 'off') return false
   throw new ConfigError('RELAY', `must be "on" or "off", got "${raw}"`)
+}
+
+export function parseAgents(raw: string | undefined, publicUrl: string | null): boolean {
+  if (raw === undefined || raw === 'off') return false
+  if (raw !== 'on') throw new ConfigError('AGENTS', `must be "on" or "off", got "${raw}"`)
+  if (publicUrl === null) throw new ConfigError('PUBLIC_URL', 'must be set when AGENTS is on, so agents are given the right addresses')
+  return true
 }
 
 export function parsePublicUrl(raw: string | undefined, variable = 'PUBLIC_URL'): string | null {
@@ -198,5 +220,6 @@ export function loadConfig(env: Env = process.env): Config {
     relayMaxTunnels: parseWhole('RELAY_MAX_TUNNELS', nonEmpty(env, 'RELAY_MAX_TUNNELS'), DEFAULT_RELAY_MAX_TUNNELS, 1, 1000),
     relayKibPerSecond: parseWhole('RELAY_KIB_PER_SECOND', nonEmpty(env, 'RELAY_KIB_PER_SECOND'), DEFAULT_RELAY_KIB_PER_SECOND, 0, 1048576),
     peer: parsePeer(env, publicUrl),
+    agents: parseAgents(nonEmpty(env, 'AGENTS'), publicUrl),
   }
 }
