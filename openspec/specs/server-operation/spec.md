@@ -16,7 +16,8 @@ server with `PEER_ROLE`), `TLS_CERT` / `TLS_KEY` (paths to a PEM certificate cha
 default `30`), `RELAY` (`on` or `off`; default `off`), `RELAY_MAX_TUNNELS` (the most relay tunnels at once; a
 whole number from 1 to 1000; default `32`),
 `RELAY_KIB_PER_SECOND` (the most KiB per second each direction of a tunnel carries; a whole number from 0 to
-1048576, 0 meaning no cap; default `512`), and for a team with more than one server (`team-servers`): `PEER_ROLE`
+1048576, 0 meaning no cap; default `512`), `AGENTS` (`on` or `off`; default `off`; with `on`, `PUBLIC_URL` is
+required, `agent-access`), and for a team with more than one server (`team-servers`): `PEER_ROLE`
 (`primary` or `secondary`; unset means a single server); on a secondary, `PEER_URL` (the primary's address, in the
 form of `PUBLIC_URL` and different from it), `PEER_FP` (optional: the primary's certificate fingerprint, 64
 hexadecimal digits, compared case-insensitively) and `PEER_SECRET` (the secret the primary holds for this secondary,
@@ -80,6 +81,14 @@ naming the variable. The certificate is read at startup; replacing it takes effe
 - **WHEN** on a secondary `PEER_URL` equals `PUBLIC_URL`
 - **THEN** the server refuses to start and names `PEER_URL`
 
+#### Scenario: Agents without a public address
+- **WHEN** `AGENTS` is `on` and `PUBLIC_URL` is not set
+- **THEN** the server refuses to start and names `PUBLIC_URL`
+
+#### Scenario: Invalid agents setting
+- **WHEN** `AGENTS` is `yes`
+- **THEN** the server refuses to start and names `AGENTS`
+
 ### Requirement: TLS served directly or by a terminator
 
 With `TLS_CERT` and `TLS_KEY` set, the server SHALL serve TLS itself (TLS 1.2 or later) on its port. Without
@@ -111,11 +120,17 @@ at startup, and SHALL refuse to start on a database whose schema is newer than i
 ### Requirement: Health check
 
 The server SHALL answer `GET /healthz` with HTTP 200 while a query on one of its own tables succeeds, and
-with HTTP 503 when it fails. Any other plain HTTP request SHALL be answered with HTTP 404.
+with HTTP 503 when it fails. With `AGENTS` on, the paths of `agent-access` (`/mcp`, `/oauth/authorize`, `/oauth/token` and the
+`/.well-known/` metadata documents) SHALL be answered as that capability says. Any other plain HTTP request SHALL be
+answered with HTTP 404.
 
 #### Scenario: Healthy
 - **WHEN** a container health check requests `/healthz` on a running server
 - **THEN** it receives HTTP 200
+
+#### Scenario: Unknown path with agents on
+- **WHEN** `AGENTS` is `on` and a client requests `/oauth/register`
+- **THEN** it receives HTTP 404
 
 ### Requirement: No outbound connections
 
@@ -125,7 +140,8 @@ that host, and nothing else. A primary and a single server only accept connectio
 every peer link are connections a primary accepts.
 
 #### Scenario: No socket opened by the server
-- **WHEN** a test exercises every operation, a relay tunnel from open to close, and every admin command while
+- **WHEN** a test exercises every operation, a relay tunnel from open to close, every admin command, and with
+  `AGENTS=on` an OAuth authorization and token exchange and every MCP tool, while
   observing every client socket the process opens, on a single server and on a primary with two linked secondaries
 - **THEN** the server process opened none
 
@@ -139,21 +155,33 @@ every peer link are connections a primary accepts.
 
 ### Requirement: Secrets stay out of logs
 
-The server and the admin command line SHALL NOT write credentials or invite codes to logs. The invite link
-printed by `invite create` is the only place an invite code appears.
+The server and the admin command line SHALL NOT write credentials, invite codes, agent key secrets, OAuth
+authorization codes, access tokens or refresh tokens to logs. The invite link printed by `invite create` is the only
+place an invite code appears, and the output of `agent create` the only place an agent key's secret appears.
 
 #### Scenario: Join logged
 - **WHEN** a device joins
 - **THEN** the log line names the member and device but contains neither the invite code nor the credential
 
+#### Scenario: Agent call logged
+- **WHEN** an agent calls `hand_off` with an access token
+- **THEN** the log line names the key's id, the tool and the handoff id, and contains neither the token, the key's
+  secret, nor the handoff's title or body
+
 ### Requirement: Graceful shutdown
 
 On SIGTERM or SIGINT the server SHALL stop accepting connections, close open connections with close code
-1001 and close the database before exiting.
+1001, answer any new HTTP request with 503 and `Connection: close`, let the HTTP requests already being served
+finish for at most 5 seconds, and close the database only after they finished or that time ran out, before exiting.
 
 #### Scenario: Container stop
 - **WHEN** the container is stopped while devices are connected
 - **THEN** each device's connection is closed with code 1001 and the process exits with status 0
+
+#### Scenario: Stopped during an agent's request
+- **WHEN** the server is stopped while an agent's `hand_off` request is being served
+- **THEN** that request is answered or its connection closed before the database is closed, and the process exits
+  with status 0 without an error about a closed database
 
 ### Requirement: Container image
 

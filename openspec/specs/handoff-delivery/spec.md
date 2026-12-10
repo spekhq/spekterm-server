@@ -26,9 +26,10 @@ after `sentAt`; `deviceCount` is the number of the recipient's devices that are 
 
 ### Requirement: Recipients
 
-The recipient SHALL be a member of the team who has not been removed, other than the sender. The handle is
-compared case-insensitively. An unknown or removed handle SHALL be refused with `RECIPIENT_UNKNOWN`; the
-sender's own handle SHALL be refused with `RECIPIENT_IS_SELF`.
+The recipient of a handoff a device sends SHALL be a member of the team who has not been removed, other than the
+sender. The handle is compared case-insensitively. An unknown or removed handle SHALL be refused with
+`RECIPIENT_UNKNOWN`; the sender's own handle SHALL be refused with `RECIPIENT_IS_SELF`. The recipient of a handoff an
+agent sends through its key (`agent-access`) SHALL be the key's own member, and only that member.
 
 #### Scenario: Unknown recipient
 - **WHEN** a device sends to `nobody`
@@ -37,6 +38,10 @@ sender's own handle SHALL be refused with `RECIPIENT_IS_SELF`.
 #### Scenario: Sending to oneself
 - **WHEN** Sam's laptop sends to `sam`
 - **THEN** the server answers `RECIPIENT_IS_SELF`
+
+#### Scenario: An agent's handoff goes to its own member
+- **WHEN** ChatGPT, holding an agent key of Sam's, calls `hand_off`
+- **THEN** the handoff is stored with Sam as both sender and recipient, and is offered to Sam's devices
 
 ### Requirement: Handoff text limits
 
@@ -90,7 +95,7 @@ retention (`handoff-status`, 90 days after its last change); a send after that i
 ### Requirement: Hourly rate per member
 
 The server SHALL accept at most `HANDOFF_RATE_PER_HOUR` new handoffs from one member in any 60-minute window,
-across all of the member's devices: a send at time `t` counts the member's handoffs sent after `t − 60 min`.
+across all of the member's devices and agent keys: a send at time `t` counts the member's handoffs sent after `t − 60 min`.
 A send over the limit SHALL be refused with `RATE_LIMITED`, with `detail.retryAt` (milliseconds since the
 epoch): the earliest time at which the same send would be accepted. A resend answered with `duplicate: true`
 SHALL NOT count.
@@ -107,11 +112,17 @@ SHALL NOT count.
 - **WHEN** a member sent 30 handoffs in the last hour and the server restarts with a rate of 10
 - **THEN** a send is refused, and `detail.retryAt` is when the 21st-newest of those 30 leaves the window
 
+#### Scenario: Agents and devices share the rate
+- **WHEN** the rate is 30, Sam's desktop sent 20 handoffs in the last hour and Sam's agent sends 10
+- **THEN** the agent's next `hand_off` is refused as rate-limited, and so is the desktop's next `handoff.send`
+
 ### Requirement: Offering to one device at a time
 
 The server SHALL offer each pending handoff to at most one of the recipient's connections at a time, by
-sending it a `handoff.incoming` event with `id`, `clientId` (the id the sender chose in `handoff.send`), `from`
-(`id`, `handle`, `displayName`), `payload` (`enc`, `title`, `body`), `sentAt` and `expiresAt`. A connection is
+sending it a `handoff.incoming` event with `id`, `clientId` (the id the sender chose in `handoff.send`, or for an agent's
+handoff the id the server stored for it), `from` (`id`, `handle`, `displayName`), `payload` (`enc`, `title`,
+`body`), `sentAt`, `expiresAt`, and, only for a handoff an agent sent through its key, `agent` (`id`, `name`): the
+key's id and name, also after the key was revoked. A connection is
 **ready** once the answer to its successful `join` or `hello` has been sent; events SHALL be sent only to ready
 connections. Among a recipient's ready connections the server SHALL choose the one that became ready most recently.
 It SHALL offer:
@@ -163,6 +174,14 @@ connection, if any.
 - **WHEN** the admin command line revoked Sam's laptop, the server has not yet closed its connection, and Alex
   sends to `sam` while Sam's desktop is also connected
 - **THEN** the laptop receives no `handoff.incoming` and is closed with 4004, and the desktop receives the event
+
+#### Scenario: Handoff from an agent
+- **WHEN** Codex sends a handoff through Sam's agent key named "Codex" and Sam's desktop is connected
+- **THEN** the desktop's `handoff.incoming` carries `from.handle: "sam"` and `agent: {id: <the key's id>, name: "Codex"}`
+
+#### Scenario: Handoff from a device carries no agent
+- **WHEN** Alex's desktop sends to `sam`
+- **THEN** Sam's `handoff.incoming` has no `agent` field
 
 ### Requirement: Acknowledging delivery
 

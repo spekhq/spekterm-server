@@ -169,7 +169,7 @@ changes nothing SHALL NOT give a new one. Deleting a report or a record for rete
 
 ### Requirement: Status records
 
-A status record SHALL describe a handoff the member sent, in its current state:
+A status record SHALL describe a handoff a device of the member sent, in its current state:
 `{ "seq": number, "id": string, "clientId": string, "to": { "id", "handle", "displayName", "removed" }, "sentFrom": string,
 "status": string, "sentAt": number, "expiresAt": number, "changedAt": number, "deliveredAt"?: number,
 "reports"?: number, "payload"?: { "enc": "none", "text": string } }`.
@@ -191,11 +191,11 @@ A status record SHALL NOT carry the handoff's title or body.
 
 ### Requirement: Syncing the sender's handoffs
 
-An authenticated device SHALL be able to ask for the handoffs its member sent that changed after a sequence
+An authenticated device SHALL be able to ask for the handoffs its member's devices sent that changed after a sequence
 number with `handoff.sync` carrying `after` (a non-negative integer; absent means 0). The answer SHALL be
 `{ "records": [StatusRecord], "more": boolean, "latest": number, "reset": boolean }`:
 
-- `records` are the member's sent handoffs whose sequence number is greater than `after`, in increasing order of
+- `records` are the handoffs the member's devices sent whose sequence number is greater than `after`, in increasing order of
   `seq`: at most 100, and together at most 200 KiB of UTF-8 JSON, except that the first record is always
   included;
 - `more` is `true` when there are further records; the client asks again with `after` set to the last
@@ -210,7 +210,7 @@ or negative `after` SHALL be answered `BAD_PARAMS` with `detail.field: "after"`.
 
 #### Scenario: First sync on a new device
 - **WHEN** Alex joins with a second device and sends `handoff.sync` with `after: 0`
-- **THEN** the answer lists every handoff Alex sent that the server still keeps, each in its current state
+- **THEN** the answer lists every handoff Alex's devices sent that the server still keeps, each in its current state
 
 #### Scenario: Resume after being offline
 - **WHEN** Alex's desktop stored records up to `seq` 40 and disconnected, and meanwhile one handoff was taken
@@ -236,7 +236,7 @@ A connection is **subscribed** while its latest successful `handoff.sync` answer
 answer leaves it as it was. Its starting point is
 the `seq` of the last record of that answer or, with no records, the `after` it sent (0 when the answer said
 `reset: true`). A subscribed connection SHALL receive a `handoff.status` event, carrying a status record as its
-data, for every handoff its member sent whose `seq` becomes greater than what the connection was last given
+data, for every handoff a device of its member sent whose `seq` becomes greater than what the connection was last given
 (its starting point, or the last event's `seq`), including changes made by the admin command line, in
 increasing order of `seq`, without gaps that a later event would hide. The server SHALL send these events to
 every subscribed connection of the member, and only after the answer to the request that caused the change. A
@@ -341,3 +341,22 @@ written to the log.
 #### Scenario: Log
 - **WHEN** a handoff is declined with a reason and another is done with a report
 - **THEN** the log names the handoff ids, statuses and device ids, but contains neither the reason nor the report
+
+### Requirement: An agent's handoffs are not in the Sent list
+
+A handoff an agent sent through its key (`agent-access`) SHALL NOT appear in the sender's records: not in the answer
+to `handoff.sync`, not in a `handoff.status` event. Its changes SHALL still take sequence numbers like any handoff's,
+so that `latest` stays the highest number given. Its status SHALL be reported by the recipient's device as for any
+handoff (`Reporting a status`, `Who may report`), and the agent SHALL learn it through its own tools.
+
+#### Scenario: Agent's handoff absent from sync
+- **WHEN** Sam's agent sent a handoff that is now `done`, and Sam's desktop sends `handoff.sync` with `after: 0`
+- **THEN** the answer's records do not include it, and `latest` is at least its sequence number
+
+#### Scenario: No status event for an agent's handoff
+- **WHEN** Sam's desktop is subscribed to status events and reports `taken` for a handoff Sam's agent sent
+- **THEN** no `handoff.status` event for that handoff is sent to any of Sam's connections
+
+#### Scenario: Reported like any other
+- **WHEN** Sam's desktop acknowledged a handoff from Sam's agent and reports `done` with a report
+- **THEN** the answer is `{status: "done"}` and the agent's `get_handoff` for it returns `status: "done"` with the report
