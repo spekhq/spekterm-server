@@ -219,7 +219,7 @@ after it is upgraded. Record each outcome in `docs/agents.md`.
   - once with `codex mcp login`, a configured client id and secret, and an `--oauth` key whose redirect URI is Codex's loopback callback.
 
   Record the callback's exact path, and the `Accept` and `Origin` its requests carried.
-- [ ] 9.3 Try Muse Code with a header in its settings, and record whether it connects.
+- [x] 9.3 Try Muse Code with a header in its settings, and record whether it connects.
 
 ## 10. Verification
 

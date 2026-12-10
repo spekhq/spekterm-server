@@ -200,8 +200,8 @@ The 20 most recent handoffs sent through this key, newest first. Read-only.
 
 ## 7. Connecting an agent
 
-Each agent's setup below comes from its own documentation (read 2026-12-10). None has yet been tried against a
-server; each is marked so until it is, and the outcome is recorded here.
+Each agent's setup below comes from its own documentation (read 2026-12-10). Each is marked *untried* until it has
+been tried against a real server, and the outcome is recorded here.
 
 **ChatGPT** (developer mode, a custom connector) — *untried.* Create the key with `--chatgpt`, which registers
 ChatGPT's redirect URI `https://chatgpt.com/connector_platform_oauth_redirect`. In the connector, give the MCP
@@ -224,11 +224,14 @@ id and secret, and run `codex mcp login spekterm`. Unconfirmed: the callback's e
 **Grok** (the xAI API's remote MCP tool) — *untried.* Give the MCP address as the server URL and
 `Bearer <id>.<secret>` of a bearer key as its authorization value.
 
-**Claude Code** — *untried.*
+**Claude Code** — *tried 2026-12-10 (Claude Code 2.1), works.* With a bearer key:
 `claude mcp add --transport http spekterm https://team.example.com/mcp --header "Authorization: Bearer <id>.<secret>"`.
+It handed off, and read the status and the report back with `get_handoff`.
 
-**Muse** — *untried.* An agent that can send a header uses a bearer key; one that runs OAuth with a fixed client id
-and secret uses an OAuth client key.
+**Muse** — *tried 2026-12-10, works.* With a bearer key: in Muse's MCP server settings, give the MCP address and a
+header `Authorization` with the value `Bearer <id>.<secret>`. Muse calls from its own servers on the internet (from
+changing addresses), so the server needs a certificate from a public authority. It handed off, and read the status
+and the report back with `get_handoff`.
 
 Any other MCP client works if it can send a bearer header, or run the OAuth authorization-code flow with a client id
 and secret it is given.
