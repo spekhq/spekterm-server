@@ -1,7 +1,8 @@
 # spekterm-server — Product Requirements
 
 > Status: **approved** · 2026-11-03 · revised 2026-11-06 (relay for one's own phone: §2.4, §7.7, §8.5) · revised
-> 2026-11-29/30 (more than one server for the same team: §2.5, §7.8, §8.6; under review)
+> 2026-11-29/30 (more than one server for the same team: §2.5, §7.8, §8.6) · revised 2026-12-10 (agents outside
+> spekterm hand work to their member's own spekterm over MCP: §2.6, §7.9, §8.7; under review)
 >
 > This document says what spekterm-server is and why. How it is built (module layout, storage schema, the
 > exact wire format) belongs in `docs/protocol.md` and in the changes that implement it.
@@ -43,6 +44,10 @@ the desktop (§2.4, §8.5). A direct connection stays the default.
 A team that cannot afford its server being down may run **more servers** for the same team: all serve at once, each
 keeps the handoffs sent through it, and they share only who is on the team, so spekterm keeps working through
 whichever answers and nobody joins again (§2.5, §8.6).
+
+When the operator turns it on, it is also an **MCP server for a member's agents outside spekterm** (ChatGPT, Codex,
+Grok and others): with a key the admin issued, such an agent hands work to its own member's spekterm, where it
+arrives in the inbox like a teammate's handoff, and later reads what happened (§2.6, §8.7).
 
 ## 2. The problem
 
@@ -128,6 +133,23 @@ stays with the server that took it. A team may run one primary and several secon
 linked to the primary only (a star): with a mesh, every secondary would also link to every other, so that a
 revocation could cross while the primary is down, at the cost of a configuration and connections that grow with the
 square of the number of servers.
+
+### 2.6 Agents outside spekterm
+
+A member does not do all their thinking in spekterm. A plan worked out with ChatGPT in a browser, a review by Codex, a
+question answered by Grok: when it turns into work for one of the member's repositories, today the member copies the
+conclusion into a spekterm session by hand. These agents all speak MCP to remote servers, and they cannot reach the
+member's desktop, which is usually behind a home or office network and often closed. The team's server is the one
+address of the member's that is always up, reachable from the internet, and connected to their spekterm whenever it
+runs.
+
+So the server offers those agents one thing (2026-12-10): **hand work to your own member's spekterm, and learn what
+became of it.** The handoff waits on the server like any other, arrives in the member's inbox, and passes the same
+acceptance gate as a teammate's, because the text was written by an agent outside spekterm. The member's session
+reports when it is done, and the agent can read that report.
+
+What it deliberately is not: a way for outside agents to send to teammates (that would skip the sender's confirmation,
+§7.3), or to read or drive a desktop (§7.1).
 ## 3. Goals
 
 - **G1 — Hand work to a person, not to a repository.** The sender addresses a teammate. The recipient decides
@@ -145,6 +167,8 @@ square of the number of servers.
   desktop (§2.4).
 - **G7 — The team keeps working while its server is down**, when the operator runs more than one: handoffs and the
   phone relay go through whichever server answers, and nobody joins again (§2.5, §8.6).
+- **G8 — A member's agents outside spekterm can hand work to that member's spekterm**, when the operator allows it,
+  and learn the outcome, with nothing on the desktop opened without the member's acceptance (§2.6, §8.7).
 
 ## 4. Non-goals
 
@@ -159,7 +183,9 @@ square of the number of servers.
 | **Attachments, diffs, files** | v1 carries text. The recipient's agent works in the recipient's own checkout. |
 | **Federation between servers** | One team per server, or per group of servers that serve the same team (§8.6). Servers of different teams do not talk to each other. |
 | **Replicating handoffs between a team's servers, or promoting one** | Each server keeps the handoffs sent through it (§2.5, §8.6). A handoff waiting on a server that is down waits for it. |
-| **A web interface for handing off** | spekterm is the client. The server has an admin command line only. |
+| **A web interface for handing off** | spekterm is the client. The server has an admin command line only. The one page it serves is the OAuth consent page an outside agent's sign-in shows (§8.7). |
+| **An outside agent sending to a teammate** | It would carry text to another person without the sender confirming it in spekterm (§7.3). Outside agents hand off to their own member only (§2.6). |
+| **An outside agent reading or controlling a desktop** | Sessions, terminals and files stay out of the server's reach (§7.1). |
 
 ## 5. Concepts
 
@@ -176,6 +202,7 @@ square of the number of servers.
 | **Presence** | Whether a member has a connected device, as far as that member allows others to see. |
 | **Relay grant** | A credential a desktop asks the server for and gives to one of its paired phones, so that phone can ask the server for a tunnel to that desktop. Belongs to the desktop's device; revocable on its own. |
 | **Primary, secondary** | The servers of a team that runs more than one: one primary and up to eight secondaries. Members join on the primary; all serve handoffs and the relay; each secondary keeps a link to the primary to share the membership. |
+| **Agent key** | A credential the admin issues for one member and one named outside agent (ChatGPT, Codex…). It lets that agent hand work to that member only, and read what became of the handoffs it sent. Belongs to the server that issued it; revocable on its own. |
 | **Tunnel** | One relayed connection: the phone's WebSocket to the server and the desktop's WebSocket to the server, spliced. It carries the phone's TLS to the desktop, which the server cannot read. |
 
 ## 6. How it is used
@@ -233,7 +260,8 @@ sent what**. It therefore sees:
 - the team directory and presence,
 - each handoff's sender, recipient, times and status,
 - **each handoff's title, body and report**, in v1: there is no end-to-end encryption (§13.1). The setup
-  guide says so, so that every member knows the operator can read them.
+  guide says so, so that every member knows the operator can read them,
+- with agents on (§8.7), which outside agents each member uses and when, and the same text of the handoffs they send.
 
 It is **not** trusted to make anyone's spekterm do anything else. The only effects a server can cause on a
 desktop are: an item appears in the inbox, a sent handoff's status changes, the directory and presence
@@ -275,6 +303,8 @@ setting that sends automatically in v1.
   hands it to a terminal or an agent, but any program running as the same user can read that file, agents'
   shell commands included (§13.1).
 - Invites are single use and expire (default 7 days).
+- An agent key (§7.9) is stored only as a hash, shown once when the admin creates it, and revocable on its own. A key
+  meant for OAuth is accepted only to obtain short-lived tokens, never as a bearer credential by itself.
 
 ### 7.5 Transport
 
@@ -333,6 +363,24 @@ The team is small and its members are known, so v1 relies on admin removal, plus
   back. spekterm stops using a server that refuses the credential, and discards the credential only when the primary
   refuses it or a server ends a connection because the device was revoked.
 - **Each secondary makes one outbound connection**, to the primary, which the operator configured (§9).
+
+### 7.9 Agents outside spekterm
+
+- **Only to its own member.** An agent key sends to the member it was issued for, never to anyone else (§4).
+- **The member accepts on arrival, not before sending.** No confirmation on the desktop precedes the send
+  (2026-12-10): the member asked their agent for it. Some agents also ask before a write, which is not relied on. On
+  arrival the text is third-party, like a teammate's (§7.2): read in full, folder chosen, prompt filled in and never
+  sent. The server marks the item with the key it came through, so spekterm can say "from your agent ChatGPT".
+- **The agent sees only what it sent.** The status of each handoff it sent and, once done, the report. The report is
+  returned because the member's own session wrote it for the member's own agent; between people it stays third-party
+  (§13.1).
+- **A stolen key** can put items into one member's inbox, at that member's hourly rate, and read the reports of the
+  handoffs that key sent. It cannot read anything else, send to anyone else or reach a desktop. Unlike a stolen device
+  secret (§13.1), it can read a report the member's own session wrote, so a persuasive handoff that the member accepts
+  as their own agent's could bring something back. The inbox's "from your agent" label (§10) and reading before
+  accepting are what stand in the way. The admin revokes a key on its own.
+- **No new outbound connection.** OAuth clients are registered by the admin with the key; the server never fetches a
+  client's metadata.
 
 ## 8. The connection between spekterm and the server
 
@@ -415,6 +463,20 @@ The exact format lives in `docs/protocol.md`; the design is in the `server-failo
 - **The operator adds secondaries** after the team runs a spekterm that knows about more than one server; an older
   spekterm keeps using the primary only.
 
+### 8.7 The MCP endpoint
+
+The exact surface lives in `docs/agents.md`; the design is in the `agent-access` change.
+
+- **On the same port**, at `/mcp`, with the OAuth endpoints and their metadata beside it, all derived from the
+  server's public address. Off until the operator turns it on (§9).
+- **Two ways in.** An agent that can send a header uses the key as a bearer token. One that only signs in through MCP's
+  OAuth (ChatGPT) is given the key as a pre-registered client and goes through a consent page.
+- **Three tools**: hand off, get one handoff's status and report, list the latest it sent.
+- **The desktop changes nothing to receive them.** An agent's handoff is an ordinary inbox item from the member;
+  `handoff.incoming` adds which key sent it. It is not in the member's Sent list, because the member is its recipient.
+- **Hosted agents need a certificate from a public authority** and an address on the internet; a team on a private
+  network with a pinned certificate serves only agents that can be told to trust it.
+
 ## 9. Operating the server
 
 - **One container**, one data directory (SQLite), one port. Node 22, matching spekterm's toolchain.
@@ -435,6 +497,8 @@ The exact format lives in `docs/protocol.md`; the design is in the `server-failo
   members' own traffic (§2.4). Its limits (tunnels in total and per desktop, throughput per tunnel) are settings
   with defaults measured on a small ARM machine. The log shows each tunnel's duration and byte counts, never
   its content.
+- **Agents are off until the operator turns them on** (`AGENTS`), and need the server's public address. The admin
+  command line creates, lists and revokes agent keys; a key is printed once.
 
 ## 10. What changes in spekterm
 
@@ -485,6 +549,11 @@ For more than one server (§8.6), in spekterm:
 - **Settings → Team** shows every server and which are connected.
 - **The relay** asks each server for its own grant per phone and gives the phone all of them.
 
+For agents outside spekterm (§8.7), in spekterm:
+
+- **Inbox**: an item whose `handoff.incoming` names an agent shows "from your agent <name>" instead of the member's
+  own name; it stays third-party text. Nothing else is needed: an older spekterm shows it as from the member.
+
 In spekterm-android:
 
 - **Two paths**: with a grant from its desktop, the phone tries the relay alongside the desktop's own addresses,
@@ -503,6 +572,7 @@ In spekterm-android:
 | **M3** | Directory and presence. |
 | **M4** | The phone relay (§8.5): grants, tunnels and limits on the server; the desktop and the phone in their own repositories. |
 | **M5** | More than one server (§8.6): the peer links and shared membership on the server; holding every server in the desktop and the phone, in their own repositories. |
+| **M6** | Agents outside spekterm (§8.7): agent keys, the MCP endpoint and OAuth on the server; the inbox's "from your agent" label in spekterm. |
 
 M1 alone already addresses "it was not seen". M2 is what addresses "the sender cannot tell".
 
@@ -519,6 +589,8 @@ M1 alone already addresses "it was not seen". M2 is what addresses "the sender c
 | **Relayed streams overload a small server** and slow handoffs for the team. | Off until the operator turns it on; tunnels and throughput capped, with defaults measured on a two-core ARM NAS; handoffs stay on their own connections. |
 | **A team's only server goes down** and nothing crosses until someone fixes it. | Optional additional servers (§8.6). |
 | **A revocation does not reach a server that cannot reach the primary, or, while the primary is down, the other secondaries.** | The command line names the servers that have not heard of it and the same command can be run there; spekterm stops using a server that refuses the credential, and discards it only when the primary refuses it (§7.8). |
+| **An agent key leaks** from an agent's configuration. | It reaches one member's inbox, at their rate, through the acceptance gate, and reads only its own handoffs' reports; the admin revokes it (§7.9). |
+| **Hosted agents change how they connect** (MCP's transport and sign-in were revised in 2026). | The MCP layer is the protocol authors' SDK, pinned and tested in both protocol eras; the agents tried are listed in `docs/agents.md`. |
 | **The relay widens the desktop's exposure.** | Blind relay, desktop's certificate pinned inside the tunnel, the desktop's own authentication unchanged, off until the member turns it on (§7.7). |
 
 ## 13. Open questions
@@ -570,3 +642,7 @@ None at present.
   membership is shared (§8.6).
 - **Any number of servers, in a star** (2026-11-30): one primary and up to eight secondaries, each secondary linked to
   the primary only. A mesh was weighed and set aside (§2.5).
+- **Outside agents hand work to their own member, over MCP on the team server** (2026-12-10). The first scenario is an
+  agent such as ChatGPT handing work to its member's own spekterm; sending to teammates is not in scope (§2.6, §4).
+- **No confirmation on the desktop before an outside agent's handoff is sent** (2026-12-10); the inbox's acceptance
+  gate on arrival is the confirmation (§7.9).
